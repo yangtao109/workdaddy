@@ -33,6 +33,26 @@ function detectWindowsPrivilege(run = spawnSync) {
   throw new Error('无法确认 Windows 进程是否为普通用户权限');
 }
 
+// Native children inherit the real Windows token. Ask the installed helper to
+// verify it (including saved consent for elevated sessions), never an env flag.
+function detectNativeWindowsPrivilege(appDir, profile, run = spawnSync) {
+  const result = run(path.join(appDir, 'WorkDaddyLauncher.exe'), [
+    '--launch-context', '--profile', profile, '--app-dir', appDir,
+  ], { encoding: 'utf8', windowsHide: true, timeout: 10000 });
+  if (!result || result.error || result.status !== 0) {
+    throw new Error('无法验证 Windows 启动权限或兼容安装授权，请重新运行安装程序');
+  }
+  let context;
+  try { context = JSON.parse(result.stdout); } catch (_) {
+    throw new Error('Windows 启动权限检测返回无效数据');
+  }
+  if (!context || context.profile !== profile ||
+      !['standard', 'elevated'].includes(context.privilege)) {
+    throw new Error('Windows 启动权限或客户端身份不匹配');
+  }
+  return context.privilege;
+}
+
 function assertStandardWindowsPrivilege(run = spawnSync) {
   const privilege = detectWindowsPrivilege(run);
   if (privilege !== 'standard') throw new Error('拒绝以管理员或 elevated 权限运行 WorkDaddy');
@@ -87,6 +107,7 @@ function parseCimProcessResult(result, options = {}) {
   }
   if (result.status !== 0) {
     const detail = String(result.stderr || '').trim();
+    if (options.allowTransientNotFound && /(0x80041002|ObjectNotFound|not found)/i.test(detail)) return [];
     throw new Error(`CIM process query exited with status ${result.status}${detail ? ': ' + detail : ''}`);
   }
   const output = String(result.stdout || '').trim();
@@ -132,7 +153,7 @@ function buildNativeProcessQuery(helperPath, processSource) {
     throw new Error('Native process query requires a trusted absolute helper and source');
   }
   const quotedHelper = helper.replace(/'/g, "''");
-  return `. '${quotedHelper}'; ${source} | ForEach-Object { ConvertTo-WorkDaddyProcessRecord -Process $_ } | ConvertTo-Json -Compress -Depth 4`;
+  return `. '${quotedHelper}'; ${source} | ForEach-Object { ConvertTo-WorkDaddyProcessRecordIfPresent -Process $_ } | Where-Object { $null -ne $_ } | ConvertTo-Json -Compress -Depth 4`;
 }
 
 function sameWindowsFilePath(a, b) {
@@ -156,18 +177,22 @@ function assertSameProcessIdentity(original, current) {
   return after;
 }
 
-function filterVerifiedWindowsProcesses(expectedBinary, processes, realpath = fs.realpathSync.native) {
+function filterVerifiedWindowsProcesses(expectedBinary, processes, realpath = fs.realpathSync.native, allowedProcessNames = null) {
   const expected = resolveWindowsExecutable(expectedBinary, realpath);
   const expectedDir = path.win32.dirname(expected);
   const expectedName = path.win32.basename(expected).toLowerCase();
-  if (!ALLOWED_WORKBUDDY_PROCESS_NAMES.has(expectedName)) {
+  const allowedNames = allowedProcessNames
+    ? new Set(Array.from(allowedProcessNames, (name) => String(name).toLowerCase()))
+    : new Set([expectedName]);
+  if (!allowedNames.has(expectedName) || Array.from(allowedNames).some((name) => !/^[^\\/:*?"<>|\0]+\.exe$/i.test(name)) ||
+      (!allowedProcessNames && !ALLOWED_WORKBUDDY_PROCESS_NAMES.has(expectedName))) {
     throw new Error('Expected executable is not a WorkBuddy-family binary');
   }
   const verified = [];
   for (const item of Array.isArray(processes) ? processes : []) {
     const process = validateProcessRecord(item);
     const name = process.Name.toLowerCase();
-    if (name !== expectedName) continue;
+    if (!allowedNames.has(name)) continue;
     let executable;
     try {
       executable = resolveWindowsExecutable(process.ExecutablePath, realpath);
@@ -370,6 +395,7 @@ module.exports = {
   assertDaemonTerminationIdentity,
   assertSameProcessIdentity,
   detectWindowsPrivilege,
+  detectNativeWindowsPrivilege,
   assertStandardWindowsPrivilege,
   assertVerifiedNodeProcess,
   buildNativeProcessQuery,

@@ -4,16 +4,17 @@
  *
  * 冷启动流程：
  *   1) 确保 daemon 运行 —— watchdog 常驻（崩溃自动拉起）；daemon 版本与内置不一致时强制重启
- *   2) 若 WorkBuddy 已在运行，弹窗要求用户完全退出，本次入口安静结束
- *   3) 否则以自动选择的 CDP 端口启动 → 等端口 → 注入
+ *   2) 若当前 profile 的 WorkBuddy 已在运行但没有 CDP，先按已验证 PID 重启
+ *   3) 以自动选择的 CDP 端口启动 → 等端口 → 注入
  *
  * 由 launcher.cmd 调用（cmd 负责兜底找 node），也可 node win-launcher.js 直接运行。
  * 默认按普通用户运行；用户明确以管理员身份启动时，先通过桌面 Shell
- * 重启为标准权限。真正关闭 UAC、没有过滤 token 时才继续当前权限。
+ * 重启为标准权限。仅无标准桌面令牌且安装时明确同意的会话可用管理员兼容模式。
  */
 'use strict';
 
 const fs = require('fs');
+const { readWorkBuddyInstallation, waitForStableWorkBuddyInstallation } = require('./windows-startup-recovery');
 const path = require('path');
 const os = require('os');
 const net = require('net');
@@ -25,6 +26,7 @@ const {
   assertDaemonTerminationIdentity,
   assertSameProcessIdentity,
   detectWindowsPrivilege,
+  detectNativeWindowsPrivilege,
   assertVerifiedNodeProcess,
   buildNativeProcessQuery,
   filterVerifiedNodeProcesses,
@@ -38,17 +40,26 @@ const {
 let WINDOWS_PRIVILEGE = 'standard';
 if (process.platform === 'win32') {
   try {
-    WINDOWS_PRIVILEGE = detectWindowsPrivilege();
+    WINDOWS_PRIVILEGE = process.env.WBSWITCH_NATIVE_LAUNCHER === '1'
+      ? detectNativeWindowsPrivilege(path.resolve(__dirname, '..'), process.env.WBSWITCH_PROFILE || 'workbuddy-cn')
+      : detectWindowsPrivilege();
   } catch (error) {
     console.error(error.message);
     process.exit(5);
   }
 }
 const { captureMessage, captureException } = require('./sentry-report.js');
-const { getProfile, profileDataDir } = require('./profiles.js');
+const { getProfile, profileDataDir, isCodeBuddyBinary } = require('./profiles.js');
 const { isTargetForProfile } = require('./cdp-targets.js');
+const { replaceFileWithRetry } = require('./atomic-file-write.js');
+const { parseUiPortState, profileUiPortCandidates } = require('./ui-port.js');
+const { getClientLaunchArgs } = require('./client-launch-settings.js');
+const { getWorkBuddyLaunchEnv } = require('./workbuddy-launch-env.js');
+const { runPendingClientTempCleanup } = require('./client-temp.js');
 
 const SCRIPTS_DIR = __dirname;
+const WORKDADDY_APP_DIR = path.resolve(SCRIPTS_DIR, '..');
+process.env.WBSWITCH_APP_DIR = WORKDADDY_APP_DIR;
 const HOST = '127.0.0.1';
 const PROFILE_ID = process.env.WBSWITCH_PROFILE || 'workbuddy-cn';
 if (!process.env.WBSWITCH_PROFILE) process.env.WBSWITCH_PROFILE = PROFILE_ID;
@@ -60,38 +71,42 @@ const DATA_DIR =
 const API_TOKEN_FILE = path.join(DATA_DIR, '.api-token');
 const DESKTOP_RELAUNCH_ARG = '--desktop-shell-relaunch';
 const DEFAULT_UI_PORT = { 'workbuddy-cn': 47832, 'workbuddy-ai': 47833, 'codebuddy-cn': 47834, 'codebuddy-intl': 47835 }[PROFILE.id] || 47832;
-const UI_PORT = parseInt(process.env.WBSWITCH_PORT || String(DEFAULT_UI_PORT), 10);
-// watchdog/daemon inherit process.env. Persist the resolved profile port so an
-// AI launcher cannot fall back to daemon.js's legacy 47832 default.
+const REQUESTED_UI_PORT = parseInt(process.env.WBSWITCH_PORT || String(DEFAULT_UI_PORT), 10);
+let UI_PORT = REQUESTED_UI_PORT;
+// Make the profile's initial UI port available to every child process immediately.
+// configureUiPort() may replace it with a persisted fallback later.
 process.env.WBSWITCH_PORT = String(UI_PORT);
+const UI_PORT_FILE = path.join(DATA_DIR, 'ui-port.json');
 const PROFILE_CDP_PORTS = {
   'workbuddy-cn': [9222, 9226, 9227, 9228, 9229, 9230, 9231, 9232],
   'workbuddy-ai': [9223, 9233, 9234, 9235, 9236, 9237, 9238, 9239],
   'codebuddy-cn': [9224],
   'codebuddy-intl': [9225],
 };
-const DEFAULT_CDP_PORT = (PROFILE_CDP_PORTS[PROFILE.id] || [9222])[0];
+const DEFAULT_CDP_PORT = Number(PROFILE.cdp && PROFILE.cdp.port) || (PROFILE_CDP_PORTS[PROFILE.id] || [9222])[0];
 const cliCdpPort = process.argv.find((arg) => /^--cdp-port=\d+$/i.test(arg));
 const HAS_EXPLICIT_CDP_PORT = Boolean(process.env.WBSWITCH_CDP_PORT || cliCdpPort);
 let CDP_PORT = parseInt(process.env.WBSWITCH_CDP_PORT || (cliCdpPort ? cliCdpPort.split('=')[1] : '') || String(DEFAULT_CDP_PORT), 10);
 process.env.WBSWITCH_CDP_PORT = String(CDP_PORT);
+let CDP_PORT_DYNAMIC = false;
 const CDP_PORT_FILE = path.join(DATA_DIR, 'cdp-port.json');
 // 便携版/低速磁盘上的 WorkBuddy 首次启动可能超过 20 秒；超时只应在足够长的窗口后报告。
 const CDP_STARTUP_TIMEOUT_MS = 60000;
 // Electron/ShellExecute 冷启动可能超过 5 秒；过早换端口会让首个实例与重试实例发生单实例冲突。
 const CDP_PORT_RETRY_GRACE_MS = 15000;
 const INJECT_REQUEST_TIMEOUT_MS = 5000;
+// daemon 的 /api/status 可能等待后台客户端进程枚举（Windows 上旧实现曾达数秒）。
+// 启动器的 UI 端口发现与 daemon 状态读取必须容忍这种慢响应：预算过短会把仍在
+// 监听的 daemon 误判为不存在，进而误选备用端口并以「daemon 未绑定当前 UI 端口」
+// 失败退出。与 daemon 侧 spawnSync 的 10s 进程查询预算保持同量级并留出余量。
+const HTTP_GET_TIMEOUT_MS = 8000;
 const INJECT_MAX_ATTEMPTS = 6;
 const INJECT_RETRY_DELAY_MS = 1000;
 // 每个 profile 只查询自己的主程序镜像；其他 CodeBuddy/WorkBuddy profile 不参与退出判定。
-const PROFILE_PROCESS_NAMES = new Set(
-  PROFILE.id === 'workbuddy-ai' ? ['workbuddyai.exe'] :
-    PROFILE.id === 'workbuddy-cn' ? ['workbuddy.exe'] : ['codebuddy.exe']
-);
-const PROFILE_BINARY_NAMES = new Set(
-  PROFILE.id === 'workbuddy-ai' ? ['workbuddyai.exe'] :
-    PROFILE.id === 'workbuddy-cn' ? ['workbuddy.exe'] : ['codebuddy.exe']
-);
+const PROFILE_BINARY_NAME_LIST = PROFILE.binaryNames || (PROFILE.id === 'workbuddy-ai' ? ['workbuddyai.exe'] :
+  PROFILE.id === 'workbuddy-cn' ? ['workbuddy.exe'] : ['codebuddy.exe']);
+const PROFILE_PROCESS_NAMES = new Set(PROFILE_BINARY_NAME_LIST.map((name) => String(name).toLowerCase()));
+const PROFILE_BINARY_NAMES = new Set(PROFILE_BINARY_NAME_LIST.map((name) => String(name).toLowerCase()));
 
 function log(...args) {
   const line = `[launcher] ${new Date().toISOString()} [client=${PROFILE.name}] [profile=${PROFILE.id}] ${args.join(' ')}\n`;
@@ -114,6 +129,51 @@ function localApiHeaders() {
   return token ? { 'X-WorkDaddy-Token': token } : {};
 }
 
+function readUiPortFile() {
+  try { return parseUiPortState(fs.readFileSync(UI_PORT_FILE, 'utf8'), PROFILE.id); } catch (_) { return null; }
+}
+
+function writeUiPortFile(port) {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  replaceFileWithRetry(UI_PORT_FILE, JSON.stringify({
+    profileId: PROFILE.id,
+    port,
+    updatedAt: new Date().toISOString(),
+  }) + '\n', 0o600);
+}
+
+function useUiPort(port) {
+  UI_PORT = port;
+  process.env.WBSWITCH_PORT = String(port);
+  writeUiPortFile(port);
+  return port;
+}
+
+async function configureUiPort() {
+  const candidates = profileUiPortCandidates(PROFILE.id, {
+    preferredPort: REQUESTED_UI_PORT,
+    persistedPort: readUiPortFile(),
+  });
+  for (const port of candidates) {
+    const response = await httpGet(port, '/api/status', localApiHeaders());
+    if (!response || response.status !== 200) continue;
+    let status;
+    try { status = JSON.parse(response.body); } catch (_) { continue; }
+    if (status && status.profile && status.profile.id === PROFILE.id &&
+        status.dataDir && sameWindowsPath(status.dataDir, DATA_DIR)) {
+      log('发现当前 profile daemon UI 端口: ' + port);
+      return useUiPort(port);
+    }
+  }
+  for (const port of candidates) {
+    if (await isLocalPortAvailable(port)) {
+      log((port === DEFAULT_UI_PORT ? '选择默认' : '选择备用') + ' daemon UI 端口: ' + port);
+      return useUiPort(port);
+    }
+  }
+  throw new Error('当前 profile 的 daemon UI 端口均不可绑定。请关闭占用端口的软件或 WSL2/Hyper-V 后重试');
+}
+
 function relaunchWithDesktopShell(nodeBin) {
   const helper = path.join(SCRIPTS_DIR, 'windows-relaunch-standard.ps1');
   if (!fs.existsSync(helper)) throw new Error('缺少标准权限重启脚本 windows-relaunch-standard.ps1');
@@ -131,17 +191,27 @@ function relaunchWithDesktopShell(nodeBin) {
   }
 }
 
-function runHiddenPowerShell(script) {
+function runHiddenPowerShell(script, options = {}) {
   if (process.platform !== 'win32') return;
   try {
     const encoded = Buffer.from(String(script), 'utf16le').toString('base64');
     // Resolve the system PowerShell explicitly. The managed Node runtime may
     // resolve a different shim when the shortcut is launched via wscript.
     const powershell = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-    const result = spawnSync(powershell, [
+    const args = [
       '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass',
       '-EncodedCommand', encoded,
-    ], { stdio: 'ignore', windowsHide: true, timeout: 10000 });
+    ];
+    if (options.detached) {
+      const child = spawn(powershell, args, {
+        stdio: 'ignore', windowsHide: true, detached: true,
+      });
+      child.once('error', (error) => log('Windows 本地提示调用失败: ' + error.message));
+      child.unref();
+      log('Windows 本地提示已异步派发');
+      return;
+    }
+    const result = spawnSync(powershell, args, { stdio: 'ignore', windowsHide: true, timeout: 10000 });
     if (result.error) log('Windows 本地提示调用失败: ' + result.error.message);
     else if (result.status !== 0) log('Windows 本地提示退出码: ' + result.status);
     else log('Windows 本地提示已完成');
@@ -162,7 +232,9 @@ function showWindowsNotification(title, message) {
     `$n.Icon=[System.Drawing.SystemIcons]::Information; $n.Visible=$true; ` +
     `$n.BalloonTipTitle=${powershellQuote(title)}; $n.BalloonTipText=${powershellQuote(message)}; ` +
     `$n.ShowBalloonTip(5000); Start-Sleep -Milliseconds 5500; $n.Dispose()`;
-  runHiddenPowerShell(ps);
+  // A balloon notification sleeps for 5.5s while it remains visible. It must
+  // not hold up daemon/CDP startup or make a slow install look hung.
+  runHiddenPowerShell(ps, { detached: true });
 }
 
 function powershellQuote(value) {
@@ -198,7 +270,7 @@ function cdpPortCandidates() {
   const result = [];
   const profilePorts = PROFILE_CDP_PORTS[PROFILE.id] || [DEFAULT_CDP_PORT];
   const add = (port) => { if (validCdpPort(port) && !result.includes(port)) result.push(port); };
-  if (HAS_EXPLICIT_CDP_PORT || profilePorts.includes(CDP_PORT)) add(CDP_PORT);
+  if (HAS_EXPLICIT_CDP_PORT || profilePorts.includes(CDP_PORT) || CDP_PORT_DYNAMIC) add(CDP_PORT);
   const savedPort = readCdpPortFile();
   if (profilePorts.includes(savedPort)) add(savedPort);
   for (const port of profilePorts) add(port);
@@ -233,9 +305,26 @@ function isLocalPortAvailable(port) {
   });
 }
 
+function reserveEphemeralCdpPort() {
+  return new Promise((resolve) => {
+    const server = net.createServer();
+    let settled = false;
+    const finish = (port) => {
+      if (settled) return;
+      settled = true;
+      try { server.close(() => resolve(validCdpPort(port) ? port : 0)); } catch (_) { resolve(validCdpPort(port) ? port : 0); }
+    };
+    server.once('error', () => finish(0));
+    server.listen({ host: HOST, port: 0 }, () => {
+      const address = server.address();
+      finish(address && typeof address === 'object' ? Number(address.port) : 0);
+    });
+  });
+}
+
 function httpGet(port, p, headers = {}) {
   return new Promise((resolve) => {
-    const req = http.get({ host: HOST, port, path: p, headers, timeout: 1500 }, (res) => {
+    const req = http.get({ host: HOST, port, path: p, headers, timeout: HTTP_GET_TIMEOUT_MS }, (res) => {
       let body = '';
       res.on('data', (c) => (body += c));
       res.on('end', () => resolve({ status: res.statusCode, body }));
@@ -264,6 +353,10 @@ async function isWorkBuddyCdp() {
 }
 
 async function isWorkBuddyCdpAt(port, binary = null) {
+  if (PROFILE.nativeDebugPort) {
+    const native = await httpGet(PROFILE.nativeDebugPort, '/json/list');
+    if (!native || native.status !== 200) return false;
+  }
   const [version, targets] = await Promise.all([
     httpGet(port, '/json/version'),
     httpGet(port, '/json/list'),
@@ -302,11 +395,21 @@ async function configureCdpPort() {
       return port;
     }
   }
-  throw new Error('当前 profile 的 CDP 端口均被占用，无法启动 WorkBuddy');
+  const ephemeralPort = await reserveEphemeralCdpPort();
+  if (ephemeralPort) {
+    CDP_PORT = ephemeralPort;
+    CDP_PORT_DYNAMIC = true;
+    process.env.WBSWITCH_CDP_PORT = String(ephemeralPort);
+    writeCdpPortFile(ephemeralPort);
+    log('固定 CDP 端口均不可用，选择系统动态端口: ' + ephemeralPort);
+    return ephemeralPort;
+  }
+  throw new Error('当前 profile 的固定 CDP 端口均不可用，且无法分配备用端口，无法启动 WorkBuddy');
 }
 
 function strictPowerShellLines(cmd) {
-  const result = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', cmd], {
+  const utf8Command = '$OutputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); ' + cmd;
+  const result = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', utf8Command], {
     encoding: 'utf8', timeout: 10000, windowsHide: true,
   });
   if (result.error) throw result.error;
@@ -333,7 +436,7 @@ function getWorkBuddyProcesses() {
   const names = [...PROFILE_PROCESS_NAMES].map((name) => `\"${name}\"`).join(',');
   const command = buildNativeProcessQuery(
     path.join(SCRIPTS_DIR, 'windows-process-boundary.ps1'),
-    `$names=@(${names}); Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object { $names -contains $_.Name }`
+    `$names=@(${names}); Get-CimInstance Win32_Process -Filter (($names | ForEach-Object { "Name='$_'" }) -join ' OR ') -ErrorAction Stop | Where-Object { $names -contains $_.Name }`
   );
   const result = spawnSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', command], {
     encoding: 'utf8', timeout: 10000, windowsHide: true,
@@ -342,7 +445,8 @@ function getWorkBuddyProcesses() {
     requireCommandLine: true,
     requireCurrentOwner: true,
     requireNativeArguments: true,
-  });
+    allowTransientNotFound: true,
+  }).filter(row => PROFILE.kind !== 'codebuddy' || isCodeBuddyBinary(row.ExecutablePath,PROFILE.id));
 }
 
 // 仅保留为本地端口诊断；daemon 启动成功必须走 exactDaemonStatus 完整身份校验。
@@ -350,10 +454,18 @@ function daemonRunning() {
   return portOpen(UI_PORT);
 }
 
+function isPrewarmProcess(process) {
+  return /(?:^|\s)--prewarm(?:\s|$)/i.test(String(process && process.CommandLine || ''));
+}
+
 function workBuddyProcesses(binary = null) {
-  const processes = getWorkBuddyProcesses();
+  // WorkBuddy AI keeps a headless prewarm helper alive between windows. It is
+  // not the user-facing app and must not block a cold launch or be terminated.
+  const processes = getWorkBuddyProcesses().filter((process) => !isPrewarmProcess(process));
   if (!binary) return processes;
-  const verified = filterVerifiedWindowsProcesses(binary, processes);
+  const verified = filterVerifiedWindowsProcesses(
+    binary, processes, fs.realpathSync.native, PROFILE.customTarget ? PROFILE_BINARY_NAMES : null
+  );
   if (processes.length !== verified.length) {
     throw new Error('存在当前 profile 进程，但没有进程属于已验证安装目录，请先手动退出后重试');
   }
@@ -414,8 +526,8 @@ function logProcessDiagnostics(binary, prefix = 'WorkBuddy 进程诊断') {
   return rows;
 }
 
-// 桌面快捷方式是“冷启动”入口：已有 WorkBuddy 时不结束用户进程，也不抢占其窗口。
-// 进程查询失败同样按无法确认处理，避免在边界状态误重启官方应用。
+// 仅保留给旧调用方的状态查询。真正的启动流程会在 findWorkBuddy() 后，
+// 通过 quitWorkBuddy() 对当前 profile 的已验证进程做精确重启。
 function requireWorkBuddyClosedBeforeLaunch() {
   if (process.platform !== 'win32') return false;
   let rows;
@@ -463,19 +575,26 @@ function findNode() {
       .filter((p) => fs.existsSync(p))
       .sort();
   } catch (_) {}
-  // Existing installs may have a watchdog/daemon still running under WorkBuddy's
-  // managed Node. Reuse that runtime first so identity checks can see the old
-  // process during an upgrade; fresh installs still prefer the bundled runtime.
-  const hasExistingWatchdogState = fs.existsSync(path.join(DATA_DIR, 'watchdog.pid'));
-  if (hasExistingWatchdogState && verDirs.length) {
-    return resolveWindowsExecutable(verDirs[verDirs.length - 1]);
+
+  // A stale watchdog.pid is not evidence that the daemon uses WorkBuddy's
+  // managed Node. Select a runtime only when its exact daemon/watchdog process
+  // is actually running; otherwise a stale PID file can make identity checks
+  // reject a valid daemon started by the bundled runtime.
+  const candidates = [];
+  for (const candidate of [bundled, ...verDirs]) {
+    try {
+      const resolved = resolveWindowsExecutable(candidate);
+      if (!candidates.some((item) => sameWindowsPath(item, resolved))) candidates.push(resolved);
+    } catch (_) {}
   }
-  try {
-    if (fs.existsSync(bundled)) return resolveWindowsExecutable(bundled);
-  } catch (_) {}
-  if (verDirs.length) {
-    try { return resolveWindowsExecutable(verDirs[verDirs.length - 1]); } catch (_) {}
+  for (const candidate of candidates) {
+    try {
+      if (uniqueNodeProcess(candidate, DAEMON_SCRIPT) || uniqueNodeProcess(candidate, WATCHDOG_SCRIPT)) {
+        return candidate;
+      }
+    } catch (_) {}
   }
+  if (candidates.length) return candidates[0];
   try {
     const r = spawnSync('where.exe', ['node.exe'], { encoding: 'utf8', timeout: 3000, windowsHide: true });
     const candidate = String(r.stdout || '').split(/\r?\n/).map((line) => line.trim()).find(Boolean);
@@ -493,11 +612,15 @@ function findWorkBuddy() {
       const candidate = String(p || '').trim().replace(/^"(.*)"(?:,\d+)?$/, '$1').replace(/,\d+$/, '');
       if (!candidate || !fs.existsSync(candidate)) return null;
       const resolved = resolveWindowsExecutable(candidate);
-      return PROFILE_BINARY_NAMES.has(path.win32.basename(resolved).toLowerCase()) ? resolved : null;
+      return PROFILE_BINARY_NAMES.has(path.win32.basename(resolved).toLowerCase()) &&
+        (PROFILE.kind !== 'codebuddy' || isCodeBuddyBinary(resolved,PROFILE.id)) ? resolved : null;
     } catch (_) {}
     return null;
   };
-  const runningBin = selectRunningProfileBinary([...PROFILE_BINARY_NAMES], getWorkBuddyProcesses());
+  const runningBin = selectRunningProfileBinary(
+    [...PROFILE_BINARY_NAMES],
+    getWorkBuddyProcesses().filter((process) => !isPrewarmProcess(process))
+  );
   const envBin = tryFile(process.env.WBSWITCH_WORKBUDDY_BIN);
   if (process.env.WBSWITCH_WORKBUDDY_BIN && !envBin) {
     throw new Error('WBSWITCH_WORKBUDDY_BIN 不是可验证的当前 profile 主程序');
@@ -654,10 +777,41 @@ function readWatchdogPid() {
   }
 }
 
-function watchdogState(nodeBin) {
-  const pid = readWatchdogPid();
-  const exact = uniqueNodeProcess(nodeBin, WATCHDOG_SCRIPT);
-  if (!pid) return exact ? { kind: 'untracked', pid: null, process: exact } : { kind: 'absent', pid: null };
+async function watchdogState(nodeBin) {
+  let pid = readWatchdogPid();
+  let exact = uniqueNodeProcess(nodeBin, WATCHDOG_SCRIPT);
+  if (!pid) {
+    // A detached watchdog can be visible to CIM a moment before its atomic
+    // PID-file write becomes visible. Give that startup race a short window;
+    // after it expires, a single exact process can be recovered below while
+    // ambiguous or duplicate instances still fail closed.
+    for (let attempt = 0; attempt < 10 && !pid; attempt += 1) {
+      if (attempt > 0) await sleep(250);
+      pid = readWatchdogPid();
+      if (pid) break;
+      exact = uniqueNodeProcess(nodeBin, WATCHDOG_SCRIPT);
+    }
+  }
+  if (!pid && exact) {
+    // An installer/update can remove watchdog.pid after the exact watchdog
+    // process has started but before that process exits. The executable path,
+    // entry script, owner, and profile-specific scripts directory are already
+    // stronger identity evidence than the user-writable PID file. Recreate the
+    // file only for this single exact process, then re-read it and verify the
+    // process again before allowing reuse.
+    try {
+      fs.writeFileSync(WATCHDOG_PID_FILE, String(exact.ProcessId), { flag: 'wx' });
+      log(`通过精确身份恢复缺失的 watchdog.pid=${exact.ProcessId}`);
+      pid = readWatchdogPid();
+    } catch (error) {
+      const current = readWatchdogPid();
+      if (current !== Number(exact.ProcessId)) {
+        throw new Error('当前 profile 的 watchdog.pid 缺失，且无法安全恢复: ' + error.message);
+      }
+      pid = current;
+    }
+  }
+  if (!pid) return { kind: 'absent', pid: null };
   let processes;
   try {
     processes = queryNodeProcesses(nodeBin, [pid], path.basename(WATCHDOG_SCRIPT));
@@ -752,7 +906,13 @@ function killVerifiedNodeProcess(process, nodeBin, expectedScript) {
   const result = spawnSync('taskkill', ['/F', '/PID', String(pid)], {
     stdio: 'ignore', windowsHide: true, timeout: 10000,
   });
-  if (result.error || result.status !== 0) throw new Error(`无法结束已验证进程 PID=${pid}`);
+  if (result.error || result.status !== 0) {
+    // taskkill can race with a process that exits after the final identity
+    // check. Re-query the exact PID before failing; a missing PID means the
+    // requested termination already happened.
+    if (queryNodeProcesses(nodeBin, [pid]).length === 0) return true;
+    throw new Error(`无法结束已验证进程 PID=${pid}`);
+  }
   if (queryNodeProcesses(nodeBin, [pid]).length !== 0) throw new Error(`已验证进程 PID=${pid} 未退出`);
   return true;
 }
@@ -778,7 +938,7 @@ function removeWatchdogPidIf(pid) {
 }
 
 async function stopDaemonByPort(nodeBin, allowLowerPrivilege = false) {
-  const watchdog = watchdogState(nodeBin);
+  const watchdog = await watchdogState(nodeBin);
   if (watchdog.kind === 'untracked') {
     throw new Error('发现没有当前 profile PID 文件的 watchdog 进程，拒绝复用或结束');
   }
@@ -860,7 +1020,7 @@ async function ensureDaemon(nodeBin) {
     }
   }
 
-  let watchdog = watchdogState(nodeBin);
+  let watchdog = await watchdogState(nodeBin);
   if (watchdog.kind === 'untracked') {
     throw new Error('发现没有当前 profile PID 文件的 watchdog 进程，拒绝复用或结束');
   }
@@ -928,11 +1088,18 @@ function exitSnapshot(binary = null) {
   };
 }
 
-async function killForExit(args, stage) {
+async function killForExit(args, stage, verifyGone) {
   const result = await runTaskkill(args);
   const error = result.error ? result.error.message : '';
   log(`[exit] ${stage} taskkill=${args.join(' ')} code=${result.code == null ? 'null' : result.code}${error ? ' error=' + error : ''}`);
   if (result.error || result.code !== 0) {
+    // Windows may report ERRORLEVEL 128 when the target exits between the
+    // caller's identity re-check and taskkill. Accept it only when this exact
+    // target PID has disappeared.
+    if (verifyGone && await verifyGone()) {
+      log(`[exit] ${stage} taskkill 非零但目标 PID 已消失，按竞态成功处理`);
+      return result;
+    }
     throw result.error || new Error(`${stage} taskkill 失败 (code=${result.code})`);
   }
   return result;
@@ -943,7 +1110,16 @@ async function killVerifiedWorkBuddyProcess(binary, process, force, stage) {
   const current = workBuddyProcesses(binary).find((item) => Number(item.ProcessId) === pid);
   if (!current) return false;
   assertSameProcessIdentity(process, current);
-  await killForExit([...(force ? ['/F'] : []), '/PID', String(pid)], stage);
+  await killForExit(
+    [...(force ? ['/F'] : []), '/PID', String(pid)],
+    stage,
+    async () => {
+      const after = workBuddyProcesses(binary).find((item) => Number(item.ProcessId) === pid);
+      if (!after) return true;
+      assertSameProcessIdentity(process, after);
+      return false;
+    }
+  );
   return true;
 }
 
@@ -987,16 +1163,35 @@ async function quitWorkBuddy(binary) {
 }
 
 function launchWorkBuddy(wb) {
-  const args = '--remote-debugging-port=' + CDP_PORT;
-  const child = spawn(wb, [args], {
-    cwd: path.dirname(wb), detached: true, stdio: 'ignore', windowsHide: true,
+  const environmentMode = !!(PROFILE.cdp && PROFILE.cdp.mode === 'environment');
+  const args = environmentMode ? [] : ['--remote-debugging-port=' + CDP_PORT];
+  if (PROFILE.nativeDebugPort) args.push('--inspect=127.0.0.1:' + PROFILE.nativeDebugPort);
+  args.push(...getClientLaunchArgs(DATA_DIR, PROFILE.id, process.platform));
+  const env = getWorkBuddyLaunchEnv(PROFILE, DATA_DIR, process.platform, process.env);
+  if (environmentMode) env.WORKBUDDY_REMOTE_DEBUGGING_PORT = String(CDP_PORT);
+  const child = spawn(wb, args, {
+    // WorkBuddy 是 GUI 程序：windowsHide:true 会把 STARTUPINFO 的 wShowWindow 置为 SW_HIDE，
+    // 新版 Electron 主窗口显示走 ShowWindow(SW_SHOWDEFAULT) 会继承该值，导致主窗口隐藏启动、
+    // 只剩托盘图标。windowsHide 只应用于控制台子进程防黑窗。
+    cwd: path.dirname(wb), detached: true, stdio: 'ignore', windowsHide: false, env,
   });
-  child.on('error', (e) => { log('启动 WorkBuddy 失败: ' + e.message); });
+  const state = { method: 'node-spawn', pid: Number.isSafeInteger(child.pid) ? child.pid : null, errorCode: null, exitCode: null, signal: null };
+  child.on('error', (e) => {
+    state.errorCode = String(e && e.code || 'spawn-error').slice(0, 80);
+    log('启动 WorkBuddy 失败: ' + e.message);
+  });
+  child.on('exit', (code, signal) => {
+    state.exitCode = Number.isInteger(code) ? code : null;
+    state.signal = signal ? String(signal).slice(0, 32) : null;
+  });
   child.unref();
-  return { method: 'node-spawn', pid: child.pid };
+  return state;
 }
 
 async function waitForWorkBuddyCdp(binary) {
+  await runPendingClientTempCleanup(DATA_DIR, PROFILE, {
+    isStopped: () => getWorkBuddyProcesses().length === 0,
+  });
   const deadline = Date.now() + CDP_STARTUP_TIMEOUT_MS;
   let retryWithoutCdpArg = false;
   let retryOnNextPort = false;
@@ -1031,7 +1226,8 @@ async function waitForWorkBuddyCdp(binary) {
         continue;
       }
     }
-    if (hasProcessWithoutArg && elapsed >= 5000 && !retryWithoutCdpArg) {
+    if (!(PROFILE.cdp && PROFILE.cdp.mode === 'environment') &&
+        hasProcessWithoutArg && elapsed >= 5000 && !retryWithoutCdpArg) {
       // 单实例宿主可能接管了第一次启动请求；精确结束该安装目录的进程树后只重试一次。
       logProcessDiagnostics(binary, '启动后进程未携带 CDP 参数，准备重试');
       retryWithoutCdpArg = true;
@@ -1112,8 +1308,522 @@ async function injectNowOrPending() {
   return true;
 }
 
+function hasElevatedSessionConsent() {
+  try {
+    return runNativeHelper([
+      '--check-elevated-session', '--profile', PROFILE.id, '--app-dir', WORKDADDY_APP_DIR,
+    ]).status === 0;
+  } catch (_) { return false; }
+}
+
+function nativeHelperPath() {
+  return path.join(WORKDADDY_APP_DIR, 'WorkDaddyLauncher.exe');
+}
+
+function runNativeHelper(args, options = {}) {
+  const helper = nativeHelperPath();
+  if (!fs.existsSync(helper)) throw new Error('缺少原生启动器 WorkDaddyLauncher.exe');
+  const result = spawnSync(helper, args, {
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: options.timeout || 20000,
+  });
+  if (result.error) throw result.error;
+  return result;
+}
+
+let nativeDiscoveryState = null;
+let nativeWatchdogAttempts = [];
+let nativeLaunchState = null;
+
+function nativeWorkBuddyProcessSummary() {
+  const summary = { queryStatus: null, count: 0, withPath: 0, uniquePathCount: 0 };
+  try {
+    const result = runNativeHelper(['--list-workbuddy', '--profile', PROFILE.id]);
+    summary.queryStatus = result.status;
+    if (result.status !== 0) return summary;
+    const rows = JSON.parse(String(result.stdout || '[]'));
+    if (!Array.isArray(rows)) return summary;
+    const paths = [];
+    summary.count = rows.length;
+    for (const row of rows) {
+      const value = String(row && row.path || '').trim();
+      if (!value) continue;
+      summary.withPath += 1;
+      if (!paths.some((item) => sameWindowsPath(item, value))) paths.push(value);
+    }
+    summary.uniquePathCount = paths.length;
+  } catch (error) {
+    summary.errorCode = String(error && error.code || 'query-failed').slice(0, 80);
+  }
+  return summary;
+}
+
+function nativeWorkBuddyDiscoverySummary() {
+  return nativeDiscoveryState ? { ...nativeDiscoveryState } : { completed: false };
+}
+
+function nativeWorkBuddyRunning() {
+  const result = runNativeHelper(['--check-workbuddy', '--profile', PROFILE.id]);
+  if (result.status === 10) return true;
+  if (result.status !== 0) throw new Error('原生 WorkBuddy 进程检测失败（错误码 ' + result.status + '）');
+  return false;
+}
+
+function stopNativeWorkBuddy() {
+  const result = runNativeHelper(['--terminate-workbuddy', '--profile', PROFILE.id], { timeout: 60000 });
+  if (result.status !== 0) {
+    const detail = String(result.stderr || '').trim();
+    const error = new Error('无法精确重启当前 WorkBuddy（错误码 ' + result.status + '）' + (detail ? ': ' + detail : ''));
+    error.exitCode = result.status;
+    throw error;
+  }
+}
+
+function findWorkBuddyNative() {
+  const candidates = [];
+  const summary = {
+    completed: false,
+    nativeProcessCount: 0,
+    explicitCandidateCount: 0,
+    registeredCandidateCount: 0,
+    portableCandidateCount: 0,
+    scannedCandidateCount: 0,
+    validCandidateCount: 0,
+  };
+  nativeDiscoveryState = summary;
+  const add = (value, source) => {
+    const candidate = String(value || '').trim().replace(/^"(.*)"(?:,\d+)?$/, '$1').replace(/,\d+$/, '');
+    if (!candidate || candidates.some((item) => sameWindowsPath(item.path, candidate))) return;
+    candidates.push({ path: candidate, source });
+    const key = source + 'CandidateCount';
+    if (Object.hasOwn(summary, key)) summary[key] += 1;
+  };
+  try {
+    const result = runNativeHelper(['--list-workbuddy', '--profile', PROFILE.id]);
+    summary.nativeProcessQueryStatus = result.status;
+    if (result.status === 0) {
+      const rows = JSON.parse(String(result.stdout || '[]'));
+      if (Array.isArray(rows)) {
+        summary.nativeProcessCount = rows.length;
+        for (const row of rows) add(row && row.path, 'explicit');
+      }
+    }
+  } catch (error) {
+    summary.nativeProcessQueryError = String(error && error.code || 'query-failed').slice(0, 80);
+  }
+  add(process.env.WBSWITCH_WORKBUDDY_BIN, 'explicit');
+  add(PROFILE.appPath, 'explicit');
+  const local = process.env.LOCALAPPDATA || '';
+  const programFiles = process.env.ProgramFiles || '';
+  const programFilesX86 = process.env['ProgramFiles(x86)'] || '';
+  const expectedNames = [...PROFILE_BINARY_NAMES];
+  const expectedName = expectedNames[0];
+  if (process.env.WBSWITCH_WORKBUDDY_DIR) {
+    for (const name of expectedNames) add(path.join(process.env.WBSWITCH_WORKBUDDY_DIR, name), 'explicit');
+  }
+  const appPathNames = PROFILE.customTarget ? [] : (PROFILE.kind === 'codebuddy' ? ['CodeBuddy.exe'] : (PROFILE.id === 'workbuddy-ai' ? ['WorkBuddyAI.exe'] : ['WorkBuddy.exe']));
+  const appPathKeys = [];
+  for (const name of appPathNames) {
+    appPathKeys.push(`HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\${name}`);
+    appPathKeys.push(`HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\${name}`);
+  }
+  const appPathCommand = "$k=@(" + appPathKeys.map(powershellLiteral).join(',') + "); Get-ItemProperty $k -ErrorAction SilentlyContinue | ForEach-Object { if ($_.'(default)') { $_.'(default)' } elseif ($_.Path) { Join-Path $_.Path " + powershellLiteral(expectedName) + " } }";
+  for (const candidate of bestEffortPowerShellLines(appPathCommand, 'App Paths')) add(candidate, 'registered');
+  const uninstallCommand = "$k=@('HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'); Get-ItemProperty $k -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -match 'WorkBuddy|CodeBuddy' } | ForEach-Object { if($_.DisplayIcon){ ($_.DisplayIcon -replace ',.*$','').Trim() } elseif($_.InstallLocation){ Join-Path $_.InstallLocation " + powershellLiteral(expectedName) + " } }";
+  for (const candidate of bestEffortPowerShellLines(uninstallCommand, '卸载注册表')) add(candidate, 'registered');
+  if (PROFILE.kind === 'codebuddy') {
+    for(const root of [path.join(local,'Programs'),programFiles,programFilesX86]) add(path.join(root,PROFILE.name,'CodeBuddy.exe'),'portable');
+  } else if (PROFILE.id === 'workbuddy-ai') {
+    add(path.join(local, 'Programs', 'WorkBuddyAI', 'WorkBuddyAI.exe'), 'portable');
+    add(path.join(local, 'Programs', 'WorkBuddy AI', 'WorkBuddyAI.exe'), 'portable');
+    add(path.join(programFiles, 'WorkBuddyAI', 'WorkBuddyAI.exe'), 'portable');
+    add(path.join(programFiles, 'WorkBuddy AI', 'WorkBuddyAI.exe'), 'portable');
+    add(path.join(programFilesX86, 'WorkBuddyAI', 'WorkBuddyAI.exe'), 'portable');
+    add(path.join(programFilesX86, 'WorkBuddy AI', 'WorkBuddyAI.exe'), 'portable');
+  } else {
+    add(path.join(local, 'Programs', 'WorkBuddy', 'WorkBuddy.exe'), 'portable');
+    add(path.join(programFiles, 'WorkBuddy', 'WorkBuddy.exe'), 'portable');
+    add(path.join(programFilesX86, 'WorkBuddy', 'WorkBuddy.exe'), 'portable');
+  }
+  const driveRoots = bestEffortPowerShellLines('(Get-PSDrive -PSProvider FileSystem).Root', '磁盘根目录');
+  for (const root of driveRoots) {
+    add(path.join(root, 'Software', PROFILE.id === 'workbuddy-ai' ? 'workbuddy-ai' : 'workbuddy', expectedName), 'portable');
+    add(path.join(root, PROFILE.id === 'workbuddy-ai' ? 'WorkBuddyAI' : 'WorkBuddy', expectedName), 'portable');
+  }
+  const scanDirs = PROFILE.kind === 'codebuddy'
+    ? [path.join(local,'Programs',PROFILE.name),path.join(local,PROFILE.name),path.join(programFiles,PROFILE.name)]
+    : PROFILE.id === 'workbuddy-ai'
+    ? [path.join(local, 'Programs', 'WorkBuddyAI'), path.join(local, 'Programs', 'WorkBuddy AI'), path.join(local, 'WorkBuddyAI')]
+    : [path.join(local, 'Programs', 'WorkBuddy'), path.join(local, 'WorkBuddy'), path.join(process.env.APPDATA || '', 'WorkBuddy')];
+  const scanCommand = [
+    '$roots=@(' + scanDirs.map(powershellLiteral).join(',') + ')',
+    'foreach($root in $roots){',
+    'if(-not (Test-Path -LiteralPath $root -PathType Container)){continue}',
+    'Get-ChildItem -LiteralPath $root -File -Recurse -Depth 5 -ErrorAction SilentlyContinue | Where-Object { $_.Name -ieq ' + powershellLiteral(expectedName) + ' } | Select-Object -ExpandProperty FullName',
+    '}',
+  ].join('; ');
+  for (const candidate of bestEffortPowerShellLines(scanCommand, '安装目录扫描')) add(candidate, 'scanned');
+  for (const item of candidates) {
+    try {
+      if (!fs.statSync(item.path).isFile()) continue;
+      if (!PROFILE_BINARY_NAMES.has(path.win32.basename(item.path).toLowerCase())) continue;
+      if (PROFILE.kind === 'codebuddy' && !isCodeBuddyBinary(item.path,PROFILE.id)) continue;
+      if (PROFILE.configuredTarget &&
+          !sameWindowsPath(path.win32.dirname(item.path), path.win32.dirname(PROFILE.appPath))) continue;
+      summary.validCandidateCount += 1;
+      summary.selectedSource = item.source;
+      summary.completed = true;
+      return fs.realpathSync.native(item.path);
+    } catch (_) {}
+  }
+  summary.completed = true;
+  return null;
+}
+
+async function stopVerifiedLegacyManagedLifecycle(bundledNode) {
+  const legacyNode = findNode();
+  if (!legacyNode || sameWindowsPath(legacyNode, bundledNode)) return false;
+  await stopDaemonByPort(legacyNode);
+  log('已通过验证边界停止旧托管 Node 的当前 profile 生命周期');
+  return true;
+}
+
+async function nativeDaemonDiagnostics() {
+  const result = {
+    uiPort: UI_PORT,
+    watchdogAttempts: nativeWatchdogAttempts.map((item) => ({ ...item })),
+    watchdogPidFile: { present: false, valid: false, pid: null },
+    daemonLockFile: { present: false },
+  };
+  try {
+    result.listeners = listenerPids(UI_PORT);
+  } catch (error) {
+    result.listenerErrorCode = String(error && error.code || 'query-failed').slice(0, 80);
+  }
+  try {
+    const pid = readWatchdogPid();
+    result.watchdogPidFile = { present: pid !== null, valid: pid !== null, pid };
+  } catch (_) {
+    result.watchdogPidFile = { present: true, valid: false, pid: null };
+  }
+  try { result.daemonLockFile.present = fs.existsSync(path.join(DATA_DIR, '.daemon.lock')); } catch (_) {}
+  try {
+    const status = await readStatus();
+    const identity = readDaemonIdentity();
+    result.status = status ? {
+      reachable: true,
+      ok: status.ok === true,
+      pid: Number.isSafeInteger(status.pid) ? status.pid : null,
+      profileMatches: Boolean(status.profile && status.profile.id === PROFILE.id),
+      dataDirMatches: Boolean(status.dataDir && sameWindowsPath(status.dataDir, DATA_DIR)),
+      versionMatches: status.version === identity.version,
+      buildMatches: status.buildId === identity.buildId,
+      privilege: String(status.privilege || 'unknown').slice(0, 32),
+    } : { reachable: false };
+    result.statusPidMatchesListener = Boolean(status && Array.isArray(result.listeners) && result.listeners.length === 1 && status.pid === result.listeners[0]);
+  } catch (error) {
+    result.status = { reachable: false, errorCode: String(error && error.code || 'invalid-response').slice(0, 80) };
+  }
+  return result;
+}
+
+async function nativeCdpDiagnostics() {
+  const ports = await Promise.all(cdpPortCandidates().map(async (port) => {
+    const [version, targets] = await Promise.all([httpGet(port, '/json/version'), httpGet(port, '/json/list')]);
+    let targetCount = null;
+    let profileTarget = false;
+    if (targets && targets.status === 200) {
+      try {
+        const rows = JSON.parse(targets.body || '[]');
+        if (Array.isArray(rows)) {
+          targetCount = rows.length;
+          profileTarget = rows.some((target) => isTargetForProfile(target, PROFILE));
+        }
+      } catch (_) {}
+    }
+    return {
+      port,
+      versionStatus: version ? version.status : null,
+      targetsStatus: targets ? targets.status : null,
+      targetCount,
+      profileTarget,
+    };
+  }));
+  return { ports, launch: nativeLaunchState ? { ...nativeLaunchState } : null };
+}
+
+function nativeDaemonStatusMatches(status) {
+  const identity = readDaemonIdentity();
+  return Boolean(
+    status && status.ok === true &&
+    status.profile && status.profile.id === PROFILE.id &&
+    status.dataDir && sameWindowsPath(status.dataDir, DATA_DIR) &&
+    status.appDir && sameWindowsPath(status.appDir, WORKDADDY_APP_DIR) &&
+    status.version === identity.version &&
+    status.buildId === identity.buildId &&
+    status.privilege === WINDOWS_PRIVILEGE
+  );
+}
+
+// 原生 helper/PowerShell/CIM 冷启动可能超过 10 秒；给 watchdog/daemon 60 秒完成初始化，
+// 避免第一次等待失败后重复清理并制造第二个启动竞态。等待期间通过 detached
+// NotifyIcon 报告进度，通知本身不能阻塞这条启动链。
+const NATIVE_DAEMON_PROGRESS_INTERVALS_MS = [15 * 1000, 30 * 1000, 45 * 1000];
+async function waitForNativeDaemon(attempts = 240, onProgress = null) {
+  const startedAt = Date.now();
+  const deadline = startedAt + attempts * 250;
+  let nextProgressIndex = 0;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    if (attempt > 0) await sleep(250);
+    if (Date.now() >= deadline) break;
+    const elapsed = Date.now() - startedAt;
+    while (onProgress && nextProgressIndex < NATIVE_DAEMON_PROGRESS_INTERVALS_MS.length &&
+      elapsed >= NATIVE_DAEMON_PROGRESS_INTERVALS_MS[nextProgressIndex]) {
+      onProgress(NATIVE_DAEMON_PROGRESS_INTERVALS_MS[nextProgressIndex]);
+      nextProgressIndex += 1;
+    }
+    const status = await readStatus();
+    if (nativeDaemonStatusMatches(status)) return status;
+  }
+  return null;
+}
+
+function stopNativeLifecycle() {
+  const result = runNativeHelper([
+    '--stop-lifecycle', '--profile', PROFILE.id, '--app-dir', WORKDADDY_APP_DIR,
+  ], { timeout: 30000 });
+  if (result.status !== 0) {
+    const detail = String(result.stderr || '').trim();
+    throw new Error('无法停止旧版 WorkDaddy 后台进程（错误码 ' + result.status + '）' + (detail ? ': ' + detail : ''));
+  }
+}
+
+async function ensureDaemonNative(nodeBin) {
+  fs.mkdirSync(path.join(DATA_DIR, 'accounts'), { recursive: true });
+  let status = await readStatus();
+  if (status && nativeDaemonStatusMatches(status)) {
+    log('daemon profile、版本、构建和实际权限均已验证，跳过启动 privilege=' + WINDOWS_PRIVILEGE);
+    return true;
+  }
+  if (status && status.appDir && !sameWindowsPath(status.appDir, WORKDADDY_APP_DIR)) {
+    throw new Error('当前客户端 profile 已由另一目录的 WorkDaddy 运行；请先从原目录停止后台服务');
+  }
+  if (status) {
+    log('daemon 身份或版本不匹配，先检查旧托管 Node 生命周期');
+    await stopVerifiedLegacyManagedLifecycle(nodeBin);
+    stopNativeLifecycle();
+    await sleep(800);
+  }
+
+  const startWatchdog = () => {
+    log('通过内置 Node 启动无 CIM watchdog: ' + nodeBin);
+    const attempt = { attempt: nativeWatchdogAttempts.length + 1, pid: null, errorCode: null, exitCode: null, signal: null };
+    nativeWatchdogAttempts.push(attempt);
+    const child = spawn(nodeBin, [WATCHDOG_SCRIPT], { detached: true, stdio: 'ignore', windowsHide: true, env: process.env });
+    attempt.pid = Number.isSafeInteger(child.pid) ? child.pid : null;
+    child.once('error', (error) => { attempt.errorCode = String(error && error.code || 'spawn-error').slice(0, 80); });
+    child.once('exit', (code, signal) => {
+      attempt.exitCode = Number.isInteger(code) ? code : null;
+      attempt.signal = signal ? String(signal).slice(0, 32) : null;
+    });
+    child.unref();
+  };
+  const waitWithProgress = () => waitForNativeDaemon(240, (elapsedMs) => {
+    const seconds = Math.max(1, Math.round(elapsedMs / 1000));
+    showWindowsNotification(WBS_BRAND, `后台服务仍在启动（已等待约 ${seconds} 秒），请勿重复点击。`);
+  });
+  showWindowsNotification(WBS_BRAND, '正在启动 WorkDaddy 后台服务，请稍候……');
+  startWatchdog();
+  status = await waitWithProgress();
+  if (status) return true;
+
+  // A previous watchdog may own the OS lock while its daemon is unhealthy.
+  // Stop only the PID whose executable path is the bundled node, then retry once.
+  log('首次等待 daemon 超时，原生 helper 清理精确 lifecycle 后重试');
+  await stopVerifiedLegacyManagedLifecycle(nodeBin);
+  stopNativeLifecycle();
+  await sleep(800);
+  showWindowsNotification(WBS_BRAND, '正在重新启动 WorkDaddy 后台服务，请稍候……');
+  startWatchdog();
+  status = await waitWithProgress();
+  if (status) return true;
+  const error = new Error('等待 WorkDaddy 后台服务启动超时');
+  error.sentryStage = 'windows-native-launcher-daemon-timeout';
+  error.sentryExtra = { daemon: await nativeDaemonDiagnostics() };
+  throw error;
+}
+
+async function waitForWorkBuddyCdpNative(binary) {
+  await runPendingClientTempCleanup(DATA_DIR, PROFILE, {
+    // Cleanup is optional: if CIM cannot verify even a headless/prewarm process,
+    // defer it rather than relying only on the native installation-path filter.
+    isStopped: () => !nativeWorkBuddyRunning() && getWorkBuddyProcesses().length === 0,
+  });
+  let restartedAfterHandoff = false;
+  let retriedAfterUpdate = false;
+  let installationChanged = false;
+  let launchInstallation = null;
+  let launchStartedAt = 0;
+  const start = () => {
+    launchInstallation = readWorkBuddyInstallation(binary);
+    installationChanged = false;
+    nativeLaunchState = launchWorkBuddy(binary);
+    launchStartedAt = Date.now();
+    log('WorkBuddy 启动请求已派发 method=' + nativeLaunchState.method + ' expectedPort=' + CDP_PORT +
+      (nativeLaunchState.pid ? ' pid=' + nativeLaunchState.pid : ''));
+  };
+  start();
+  const deadline = Date.now() + CDP_STARTUP_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    await sleep(1000);
+    for (const port of cdpPortCandidates()) {
+      if (await isWorkBuddyCdpAt(port)) {
+        CDP_PORT = port;
+        process.env.WBSWITCH_CDP_PORT = String(port);
+        writeCdpPortFile(port);
+        return true;
+      }
+    }
+    const installation = readWorkBuddyInstallation(binary);
+    installationChanged = installationChanged || installation.signature !== launchInstallation.signature;
+    const launchFailed = nativeLaunchFailed(nativeLaunchState);
+    const handoffExited = Number.isInteger(nativeLaunchState && nativeLaunchState.exitCode) &&
+      Date.now() - launchStartedAt >= 5000;
+    if (installationChanged && !retriedAfterUpdate && (launchFailed || handoffExited)) {
+      retriedAfterUpdate = true;
+      // A changed executable/archive during this attempt is evidence of an
+      // installation write, even when the launching child exits successfully
+      // after a single-instance handoff. Keep the original startup deadline
+      // and exact-process checks for both exit paths.
+      log('启动期间安装文件发生变化，等待稳定后重试一次');
+      await waitForStableWorkBuddyInstallation(binary, deadline);
+      // The official updater may have already restarted a usable instance.
+      // Reuse its verified CDP endpoint instead of stopping it again.
+      for (const port of cdpPortCandidates()) {
+        if (await isWorkBuddyCdpAt(port)) {
+          CDP_PORT = port;
+          process.env.WBSWITCH_CDP_PORT = String(port);
+          writeCdpPortFile(port);
+          return true;
+        }
+      }
+      if (nativeWorkBuddyRunning()) stopNativeWorkBuddy();
+      start();
+      continue;
+    }
+    if (launchFailed) {
+      if (!restartedAfterHandoff && !retriedAfterUpdate && nativeWorkBuddyRunning()) {
+        restartedAfterHandoff = true;
+        log('WorkBuddy 启动进程异常退出但同 profile 进程仍在运行，精确停止后重试一次');
+        stopNativeWorkBuddy();
+        await sleep(1000);
+        start();
+        continue;
+      }
+      const error = new Error('WorkBuddy 启动进程异常退出' +
+        (nativeLaunchState.errorCode ? '（' + nativeLaunchState.errorCode + '）' : '（退出码 ' + nativeLaunchState.exitCode + ' / 0x' + (nativeLaunchState.exitCode >>> 0).toString(16).toUpperCase().padStart(8, '0') + '）'));
+      error.exitCode = 14;
+      error.sentryStage = 'windows-native-launcher-workbuddy-exit';
+      error.sentryExtra = {
+        cdpPort: CDP_PORT,
+        launch: { ...nativeLaunchState },
+        processes: nativeWorkBuddyProcessSummary(),
+        discovery: nativeWorkBuddyDiscoverySummary(),
+      };
+      throw error;
+    }
+    if (!restartedAfterHandoff && !retriedAfterUpdate && handoffExited && nativeWorkBuddyRunning()) {
+      restartedAfterHandoff = true;
+      log('WorkBuddy 启动请求已被无 CDP 的单实例接管，精确停止后重试一次');
+      stopNativeWorkBuddy();
+      await sleep(1000);
+      start();
+    }
+  }
+  return false;
+}
+
+function nativeLaunchFailed(state) {
+  return Boolean(state && (
+    state.errorCode ||
+    (Number.isInteger(state.exitCode) && state.exitCode !== 0)
+  ));
+}
+
+function nativeStartupExitCode(error) {
+  return error && [11, 12, 13, 14, 15].includes(error.exitCode) ? error.exitCode : 4;
+}
+
+async function nativeStartupMain() {
+  try { fs.mkdirSync(DATA_DIR, { recursive: true }); } catch (_) {}
+  log('原生启动入口: scripts=' + SCRIPTS_DIR + ' data=' + DATA_DIR + ' pid=' + process.pid);
+  const nodeBin = path.join(SCRIPTS_DIR, 'runtime', 'node', 'node.exe');
+  if (!fs.existsSync(nodeBin)) throw new Error('安装文件不完整：缺少内置 Node.js');
+
+  await configureCdpPort();
+  await configureUiPort();
+  let wb = null;
+  if (!(await isWorkBuddyCdp())) {
+    wb = findWorkBuddyNative();
+    if (!wb) {
+      const error = new Error('未找到安装时选择的 WorkBuddy 客户端；请重新运行 WorkDaddy 安装程序修改路径');
+      error.sentryStage = 'windows-native-launcher-workbuddy-path';
+      error.sentryExtra = {
+        discovery: nativeWorkBuddyDiscoverySummary(),
+        processes: nativeWorkBuddyProcessSummary(),
+      };
+      throw error;
+    }
+  }
+  await ensureDaemonNative(nodeBin);
+
+  if (await isWorkBuddyCdp()) {
+    await injectNowOrPending();
+    log('WorkBuddy 已在 CDP 模式，组件注入已请求');
+    return 0;
+  }
+
+  if (nativeWorkBuddyRunning()) {
+    log('WorkBuddy 已运行但没有 CDP，按当前 profile 的唯一真实路径精确重启');
+    stopNativeWorkBuddy();
+    await sleep(1000);
+  }
+
+  const ok = await waitForWorkBuddyCdpNative(wb);
+  if (!ok) {
+    await captureMessage('等待 WorkBuddy CDP 端口超时', {
+      stage: 'windows-native-launcher-cdp-timeout',
+      extra: {
+        cdpPort: CDP_PORT,
+        timeoutMs: CDP_STARTUP_TIMEOUT_MS,
+        cdp: await nativeCdpDiagnostics(),
+        processes: nativeWorkBuddyProcessSummary(),
+        discovery: nativeWorkBuddyDiscoverySummary(),
+      },
+    }).catch(() => {});
+    return 3;
+  }
+  await sleep(1200);
+  await injectNowOrPending();
+  log('WorkBuddy 已由原生入口启动，组件注入已请求');
+  return 0;
+}
+
+// ---------- legacy script entry ----------
+
 // ---------- main ----------
-if (require.main === module) (async () => {
+if (require.main === module && process.env.WBSWITCH_NATIVE_LAUNCHER === '1') {
+  nativeStartupMain().then((code) => process.exit(code)).catch((error) => {
+    log('原生启动路径异常: ' + (error && error.stack || error));
+    console.error(error && error.message || error);
+    captureException(error, {
+      stage: error && error.sentryStage || 'windows-native-launcher-uncaught',
+      extra: error && error.sentryExtra || {},
+    })
+      .catch(() => {}).finally(() => process.exit(nativeStartupExitCode(error)));
+  });
+} else if (require.main === module) (async () => {
   // 入口级 breadcrumb 必须先于 Node/PowerShell/进程探测写出，避免管理员启动时
   // 探测耗时让 Windows Terminal 看起来像“空白无响应”；同一行也会落到 launcher.log。
   try { fs.mkdirSync(DATA_DIR, { recursive: true }); } catch (_) {}
@@ -1126,14 +1836,22 @@ if (require.main === module) (async () => {
     return;
   }
   if (process.platform === 'win32' && WINDOWS_PRIVILEGE === 'elevated') {
+    if (hasElevatedSessionConsent()) {
+      log('已验证管理员会话兼容安装选择，使用原生启动与精确进程管理');
+      process.env.WBSWITCH_NATIVE_LAUNCHER = '1';
+      process.exit(await nativeStartupMain());
+    }
     if (!process.argv.includes(DESKTOP_RELAUNCH_ARG)) {
       relaunchWithDesktopShell(nodeBin);
       log('管理员入口已通过桌面 Shell 重新派发；当前 elevated launcher 退出');
       process.exit(0);
     }
-    log('桌面 Shell 仍返回 elevated token（可能已关闭 UAC），继续使用当前系统权限');
+    log('桌面 Shell 仍返回 elevated token（可能已关闭 UAC），拒绝继续启动管理员权限 WorkDaddy');
+    showWindowsMessageBox(WBS_BRAND, '无法自动降回普通用户权限，已拒绝启动管理员权限 WorkDaddy。请重新运行新版安装程序确认兼容安装；普通电脑请开启 UAC 后双击快捷方式重试。');
+    process.exit(5);
   }
   await configureCdpPort();
+  await configureUiPort();
 
   await ensureDaemon(nodeBin);
 
@@ -1144,8 +1862,6 @@ if (require.main === module) (async () => {
     console.log(WBS_BRAND + '：WorkBuddy 已在调试模式，组件已注入 ✓');
     process.exit(0);
   }
-
-  if (requireWorkBuddyClosedBeforeLaunch()) process.exit(0);
 
   // 未开 CDP → 需要重启 WorkBuddy 带调试端口
   const wb = findWorkBuddy();
@@ -1182,10 +1898,14 @@ if (require.main === module) (async () => {
 })().catch((e) => {
   log('launcher 异常: ' + (e && e.stack || e));
   console.error(WBS_BRAND + ' 启动异常: ' + (e && e.message || e));
+  showWindowsMessageBox(WBS_BRAND, '启动失败：' + (e && e.message || e) + '\n\n详细信息已写入 launcher.log。');
   captureException(e, { stage: 'windows-launcher-uncaught' }).catch(() => {}).finally(() => process.exit(4));
 });
 
 module.exports = {
+  nativeLaunchFailed,
+  nativeStartupExitCode,
+  strictPowerShellLines,
   getWorkBuddyProcesses,
   workBuddyProcesses,
   requireWorkBuddyClosedBeforeLaunch,
@@ -1194,4 +1914,6 @@ module.exports = {
   tasklistProcessIds,
   workBuddyRunning,
   cdpPortCandidates,
+  reserveEphemeralCdpPort,
+  httpGet,
 };

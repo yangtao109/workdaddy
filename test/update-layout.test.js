@@ -1,9 +1,11 @@
 const assert = require('node:assert/strict');
 const childProcess = require('node:child_process');
 const fs = require('node:fs');
+const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
+const vm = require('node:vm');
 
 const repoRoot = path.resolve(__dirname, '..');
 const read = (name) => fs.readFileSync(path.join(repoRoot, 'scripts', name), 'utf8').replace(/\r\n/g, '\n');
@@ -20,9 +22,7 @@ test('Windows updater launches the installed scripts launcher', () => {
 test('Windows updater prefers profile Setup.exe and keeps ZIP compatibility', () => {
   const daemon = read('daemon.js');
   const update = read('apply-update.ps1');
-  assert.match(daemon, /profileSetup/);
-  assert.match(daemon, /profileZip/);
-  assert.ok(daemon.indexOf('profileSetup.test') < daemon.indexOf('profileZip.test'), 'Setup.exe must win when both assets exist');
+  assert.ok(daemon.indexOf("matches(a, 'Setup-") < daemon.indexOf('-win64'), 'Setup.exe must win when both assets exist');
   assert.match(daemon, /assetName.*\.exe/);
   assert.match(daemon, /packageExt/);
   assert.match(update, /Alias\('SrcZip'\)/);
@@ -44,13 +44,19 @@ test('theme apply retries CDP evaluation and persists the selection only after s
   assert.ok(route.indexOf("fs.writeFileSync(path.join(DATA_DIR, 'current-theme.json')") > route.indexOf('.then((info)'), 'failed theme must not be persisted');
 });
 
-test('Windows updater keeps an apply-update VBS bridge in the package and has a runtime fallback', () => {
+test('Windows updater applies silently through the script bridge with rollback', () => {
   const daemon = read('daemon.js');
   const build = fs.readFileSync(path.join(repoRoot, 'scripts', 'build-win-zip.sh'), 'utf8');
-  assert.match(build, /apply-update\.vbs/);
-  assert.match(build, /关键文件|required|必须/);
-  assert.match(daemon, /apply-update\.vbs/);
-  assert.match(daemon, /runtime.*vbs|生成.*VBS|写入.*VBS/i);
+  const branchStart = daemon.indexOf('if (IS_WIN) {', daemon.indexOf('function applyUpdate()'));
+  const branchEnd = daemon.indexOf("const scriptPath = path.join(__dirname, 'apply-update.sh')", branchStart);
+  const branch = daemon.slice(branchStart, branchEnd);
+  assert.match(build, /WorkDaddyLauncher\.exe/);
+  assert.match(branch, /apply-update\.ps1/);
+  assert.match(branch, /resolveApplyUpdateVbs\(\)/);
+  assert.match(branch, /pending\.json/);
+  assert.match(branch, /process\.exit\(0\)/);
+  assert.match(branch, /installer-opened/);
+  assert.doesNotMatch(branch, /launchWindowsInstaller\(srcPackage\)/);
 });
 
 test('update status exposes the running daemon version so reboot polling can finish', () => {
@@ -86,6 +92,38 @@ test('update progress hides zero-rate and unknown-ETA placeholder text', () => {
   assert.match(inject, /function formatDownloadTransfer\(status\)/);
   assert.match(inject, /if \(rate > 0\)/);
   assert.match(inject, /transfer = formatDownloadTransfer\(s\)/);
+});
+
+test('about pane exposes a manual check-for-update button with feedback', () => {
+  const inject = read('inject.js');
+  assert.match(inject, /id="wbs-about-check-update"/);
+  assert.match(inject, /class="wbs-about-feedback wbs-about-check-update"/);
+  const handler = inject.slice(inject.indexOf('var checkUpdateBtn'), inject.indexOf('var checkUpdateBtn') + 400);
+  assert.match(handler, /addEventListener\('click'/);
+  assert.match(handler, /checkForUpdate\(true\)/);
+  const fn = inject.slice(inject.indexOf('function checkForUpdate('), inject.indexOf('function updateLogTimestamp('));
+  assert.match(fn, /function checkForUpdate\(manual\)/);
+  assert.match(fn, /checkBtn\.disabled = true/);
+  assert.match(fn, /api\('\/api\/update-check\?force=1'\)/);
+  assert.match(fn, /toast\(wbsTranslateString\('已是最新版本', WBS_LANGUAGE\)/);
+  assert.match(fn, /toast\(wbsTranslateString\('检查更新失败', WBS_LANGUAGE\)/);
+  assert.doesNotMatch(fn, /\bt\('(?:检测中|检测更新|已是最新版本|发现新版本|检查更新失败|未知错误)/, 'manual-update feedback must use the main-scope translator, not the IDE-scope local t()');
+  assert.match(fn, /restore\(\)/);
+  assert.match(inject, /'检测更新': 'Check for updates'/);
+  assert.match(inject, /'检测中…': 'Checking…'/);
+});
+
+test('about pane exposes a download-link button that copies the stable latest URL', () => {
+  const inject = read('inject.js');
+  assert.match(inject, /id="wbs-about-share-download"/);
+  assert.match(inject, /class="wbs-about-feedback wbs-about-share-download"/);
+  const handler = inject.slice(inject.indexOf('var shareDownloadBtn'), inject.indexOf('var shareDownloadBtn') + 550);
+  assert.match(handler, /addEventListener\('click'/);
+  assert.match(handler, /copyPlainText\(link\)/);
+  assert.match(handler, /下载链接已复制，可直接分享/);
+  const daemon = read('daemon.js');
+  assert.match(daemon, /latestDownloadUrl: `\$\{UPDATE_BASE_URL\}\/api\/v1\/updates\/latest\/download/);
+  assert.match(inject, /'下载地址': 'Download link'/);
 });
 
 test('Windows updater stops the watchdog before waiting for the API port', () => {
@@ -155,14 +193,214 @@ test('account switching refreshes WorkBuddy after replacing auth without restart
   const lib = read('lib.js');
   const routeStart = script.indexOf("if (req.method === 'POST' && p === '/api/switch')");
   assert.notEqual(routeStart, -1);
-  const route = script.slice(routeStart, routeStart + 2600);
-  const copy = route.indexOf('switchTo(DATA_DIR, uid, log)');
+  const route = script.slice(routeStart, routeStart + 5200);
+  const copy = route.indexOf('await switchAccountForProfile(uid)');
   assert.notEqual(copy, -1);
-  assert.match(route, /await reloadWorkBuddyPage\(\)/);
+  assert.match(route, /await reloadWorkBuddyPage\(\{ waitForInjection: false, account: acct \}\)/);
   assert.doesNotMatch(route, /await quitWorkBuddy\(\)/);
   assert.doesNotMatch(route, /await relaunchWorkBuddy\(\)/);
   assert.match(lib, /function retireLogoutMarker/);
   assert.match(lib, /retireLogoutMarker\(log\);/);
+});
+
+test('account switching carries the active conversation and opens its copied target', () => {
+  const script = read('daemon.js');
+  const inject = read('inject.js');
+  const compat = read('workbuddy-compat.js');
+  const routeStart = script.indexOf("if (req.method === 'POST' && p === '/api/switch')");
+  const route = script.slice(routeStart, routeStart + 9000);
+  assert.match(route, /currentConversationId/);
+  assert.match(route, /SELECT user_id, cwd FROM sessions WHERE id = \? AND deleted_at IS NULL LIMIT 1;/);
+  assert.match(route, /不属于源账号的当前会话/);
+  const dirtyStart = script.indexOf("if (req.method === 'POST' && p === '/api/sessions/dirty')");
+  const dirtyRoute = script.slice(dirtyStart);
+  assert.match(dirtyRoute.slice(0, 900), /claimedUid && claimedUid !== currentUid/);
+  assert.match(dirtyRoute.slice(0, 900), /忽略旧会话通知/);
+  assert.match(route, /openSessionId/);
+  assert.match(inject, /conversations\.currentId/);
+  assert.match(inject, /currentConversationId: acSwitchConversationId\(\)/);
+  assert.match(inject, /function acSwitchConversationId()/);
+  assert.match(inject, /openCopiedSession/);
+  assert.match(compat, /function findConversationActivationApi\(doc, options\)/);
+  // Only real navigation sources may drive activation: the conversation-list
+  // React handler (both the WorkBuddy >= 5.7 and the <= 5.6 marker groups) or
+  // the session-navigation SDK. conversations.setCurrentConversation merely
+  // reports the active session to the main process, so it must never be used as
+  // an activation path.
+  assert.doesNotMatch(compat, /conversations\.setCurrentConversation/);
+  assert.match(compat, /CONVERSATION_NAVIGATION_MARKER_GROUPS/);
+  assert.match(compat, /\['preserveListView', 'conversationEngineRouteTarget', 'loadSession'\]/);
+  assert.match(compat, /\['dismissHoverPeek', 'syncTaskRouteFromClick'\]/);
+  assert.match(compat, /conversations\.navigateToSession/);
+  assert.match(compat, /adapter\.emit\('jump-to-conversation'/);
+  assert.match(inject, /activationApi\.hasSession\(id\)/);
+  assert.match(inject, /job\.openSessionId\) setBuildTimeout\(function \(\) \{ openCopiedSession\(job\.openSessionId\); \}, 1000\)/);
+  assert.match(inject, /OPEN_SESSION_TIMEOUT = 15000/);
+  assert.match(inject, /String\(acActiveConversationId\(\) \|\| ''\) === id/);
+  assert.match(inject, /activationApi\.activate\(id\)/);
+  assert.match(inject, /if \(isActive\(\)\) \{/);
+  assert.match(inject, /\[session-activation\]/);
+  assert.match(inject, /activationLog\('has-session'/);
+  assert.match(inject, /activationLog\('activate-called'/);
+  assert.match(inject, /'confirmed' : 'not-confirmed'/);
+  assert.match(inject, /activationLog\('timeout'/);
+  assert.match(inject, /setBuildTimeout\(function \(\) \{ openCopiedSession\(id, started, attempt \+ 1\); \}, 500\)/);
+});
+
+test('account switching does not auto-copy an opened session without an enabled rule', () => {
+  const daemon = read('daemon.js');
+  const helperStart = daemon.indexOf('function shouldStartAutoCopyJob(');
+  assert.notEqual(helperStart, -1, 'auto-copy decision must have a testable helper');
+  const helperEnd = daemon.indexOf('\n}\n', helperStart) + 3;
+  const context = {};
+  vm.runInNewContext(daemon.slice(helperStart, helperEnd), context);
+  assert.equal(context.shouldStartAutoCopyJob({ allSessions: false, sessionIds: [], workspaces: [] }, false), false);
+  assert.equal(context.shouldStartAutoCopyJob({ allSessions: false, sessionIds: [], workspaces: [] }, true), true);
+  assert.equal(context.shouldStartAutoCopyJob({ allSessions: true, sessionIds: [], workspaces: [] }, false), true);
+  assert.equal(context.shouldStartAutoCopyJob({ allSessions: false, sessionIds: ['session'], workspaces: [] }, false), true);
+  assert.equal(context.shouldStartAutoCopyJob({ allSessions: false, sessionIds: [], workspaces: ['/workspace'] }, false), true);
+  const routeStart = daemon.indexOf("if (req.method === 'POST' && p === '/api/switch')");
+  const route = daemon.slice(routeStart, routeStart + 9000);
+  assert.match(route, /shouldStartAutoCopyJob\(sourceRules, hasPendingAutoCopyTo\(sourceUid\)\)/);
+  assert.doesNotMatch(route, /hasPendingAutoCopyTo\(sourceUid\) \|\| currentConversationId/);
+});
+
+test('copied-session activation trusts the official handler even when projection ids are empty', async () => {
+  const inject = read('inject.js');
+  const start = inject.indexOf('    function openCopiedSession(sessionId, startedAt) {');
+  const end = inject.indexOf('\n    // token 过期状态', start);
+  assert.ok(start >= 0 && end > start);
+  let activeId = '';
+  let activations = 0;
+  const logs = [];
+  const context = {
+    Date,
+    String,
+    Promise,
+    console: { log: (...args) => logs.push(args.join(' ')) },
+    setBuildTimeout: setTimeout,
+    acActiveConversationId: () => activeId,
+    PROFILE_ID: 'workbuddy-cn',
+    WBS_COMPAT: {
+      findConversationActivationApi() {
+        return {
+          authoritative: true,
+          hasSession: () => Promise.resolve(null),
+          activate() {
+            activations++;
+            return true;
+          },
+        };
+      },
+    },
+    document: {
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+    },
+  };
+  vm.runInNewContext(inject.slice(start, end), context);
+  context.openCopiedSession('copied-session');
+  await new Promise((resolve) => setTimeout(resolve, 800));
+  assert.equal(activations, 1, 'an authoritative handler must not be called repeatedly when projection ids are unavailable');
+  assert.equal(activeId, '');
+  assert.ok(logs.some((line) => line.includes('[session-activation]') && line.includes('has-session')));
+  assert.ok(logs.some((line) => line.includes('official-dispatched')));
+});
+
+test('copied-session activation retries an unverified official dispatch', async () => {
+  const inject = read('inject.js');
+  const start = inject.indexOf('    function openCopiedSession(sessionId, startedAt) {');
+  const end = inject.indexOf('\n    // token 过期状态', start);
+  let activeId = '';
+  let activations = 0;
+  const logs = [];
+  const context = {
+    Date,
+    String,
+    Promise,
+    console: { log: (...args) => logs.push(args.join(' ')) },
+    setBuildTimeout: setTimeout,
+    acActiveConversationId: () => activeId,
+    PROFILE_ID: 'workbuddy-cn',
+    WBS_COMPAT: {
+      findConversationActivationApi() {
+        return {
+          authoritative: true,
+          hasSession: () => Promise.resolve(false),
+          activate() {
+            activations++;
+            if (activations >= 2) activeId = 'copied-session';
+            return true;
+          },
+        };
+      },
+    },
+    document: {
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+    },
+  };
+  vm.runInNewContext(inject.slice(start, end), context);
+  context.openCopiedSession('copied-session');
+  await new Promise((resolve) => setTimeout(resolve, 3800));
+  assert.ok(activations >= 2, 'an unverified official dispatch must be confirmed and retried');
+  assert.equal(activeId, 'copied-session');
+  assert.ok(logs.some((line) => line.includes('official-dispatched-unverified')));
+  assert.ok(logs.some((line) => line.includes('not-confirmed')));
+  assert.ok(logs.some((line) => line.includes('confirmed')));
+});
+
+test('account switching does not auto-select a session by title after reload', () => {
+  const script = read('daemon.js');
+  assert.doesNotMatch(script, /autoFocusSessionByTitle/);
+  assert.doesNotMatch(script, /sourceSessionTitle/);
+  assert.doesNotMatch(script, /\[auto-focus\]/);
+});
+
+test('WorkDaddy-triggered reload injects on the new main execution context before page load', () => {
+  const script = read('daemon.js');
+  const reloadStart = script.indexOf('async function reloadWorkBuddyPage(');
+  const reloadEnd = script.indexOf('\nconst WORKBUDDY_TARGET', reloadStart);
+  const reload = script.slice(reloadStart, reloadEnd);
+  const eventsStart = script.indexOf('function onCdpEvent(method, params)');
+  const eventsEnd = script.indexOf('\nasync function cdpLoop()', eventsStart);
+  const events = script.slice(eventsStart, eventsEnd);
+
+  assert.match(reload, /Page\.getFrameTree/);
+  assert.match(reload, /const pending = armPendingReloadInjection\(frameId\)/);
+  assert.ok(reload.indexOf('armPendingReloadInjection') < reload.indexOf("cdpSend('Page.reload'"), 'reload must be armed before navigation starts');
+  assert.ok(reload.indexOf("cdpSend('Page.reload'") < reload.indexOf('await pending.ready'), 'auto-copy callers must wait until the widget is mounted');
+  assert.match(events, /case 'Runtime\.executionContextCreated'/);
+  assert.match(events, /auxData\.isDefault === true/);
+  assert.match(events, /auxData\.frameId === pendingReloadInjection\.frameId/);
+  assert.match(events, /runPendingReloadInjection\('reload-context', context\.id\)/);
+  assert.match(events, /case 'Page\.frameNavigated'/);
+  assert.match(events, /pendingReloadInjection\.frameId = frame\.id/);
+  assert.match(events, /case 'Page\.loadEventFired'/);
+  assert.match(events, /runPendingReloadInjection\('reload-page-load'\)/);
+  assert.match(events, /suppressPageLoadInjectionForNavigation === mainFrameNavigationSerial/);
+
+  const switchStart = script.indexOf("if (req.method === 'POST' && p === '/api/switch')");
+  const switchRoute = script.slice(switchStart, switchStart + 9000);
+  const switchWrite = switchRoute.indexOf('await switchAccountForProfile(uid)');
+  assert.notEqual(switchWrite, -1);
+  assert.doesNotMatch(switchRoute.slice(0, switchWrite), /buildAutoCopyPlan\(/, 'session planning must not delay auth replacement and renderer reload');
+  assert.ok(switchRoute.indexOf('await reloadWorkBuddyPage({ waitForInjection: false })') < switchRoute.indexOf('startAutoCopyJob('), 'renderer reload must precede the background auto-copy queue');
+  const autoCopyStart = script.indexOf('function startAutoCopyJob(');
+  const autoCopyEnd = script.indexOf('\nfunction publicAutoCopyJob(', autoCopyStart);
+  const autoCopy = script.slice(autoCopyStart, autoCopyEnd);
+  assert.ok((autoCopy.match(/await yieldAutoCopyToRenderer\([^)]*\)/g) || []).length >= 2, 'auto-copy must yield before planning and each synchronous file batch');
+
+  const yieldStart = script.indexOf('async function yieldAutoCopyToRenderer(');
+  const syncStart = script.indexOf('const MAX_SESSION_EXPORT_FILES', yieldStart);
+  const yieldHelper = script.slice(yieldStart, syncStart);
+  assert.match(yieldHelper, /setImmediate/);
+  assert.match(yieldHelper, /rendererReloadPriorityPromise/);
+  assert.match(yieldHelper, /await reloadPriority/);
+  assert.match(yieldHelper, /pendingReloadInjection/);
+  assert.match(yieldHelper, /await pending\.ready/);
+  assert.match(switchRoute, /const releaseRendererReload = body\.reload \? beginRendererReloadPriority\(\) : null/);
+  assert.match(switchRoute, /finally \{\s*if \(releaseRendererReload\) releaseRendererReload\(\)/);
 });
 
 test('account switching retires WorkBuddy logout marker', () => {
@@ -235,6 +473,23 @@ test('Windows launcher keeps local port probing and profile CDP candidates defin
   assert.match(launcher, /isTargetForProfile\(target, PROFILE\)/);
 });
 
+test('Windows launcher has an OS-assigned CDP fallback when profile ports are unavailable', async () => {
+  const launcherSource = read('win-launcher.js');
+  assert.match(launcherSource, /function reserveEphemeralCdpPort\(\)/);
+  assert.match(launcherSource, /server\.listen\(\{ host: HOST, port: 0 \}/);
+  assert.match(launcherSource, /const ephemeralPort = await reserveEphemeralCdpPort\(\)/);
+  assert.match(launcherSource, /CDP_PORT_DYNAMIC/);
+
+  const launcher = require(path.join(repoRoot, 'scripts', 'win-launcher.js'));
+  const port = await launcher.reserveEphemeralCdpPort();
+  assert.ok(Number.isInteger(port) && port >= 1024 && port <= 65535);
+  await new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.once('error', reject);
+    server.listen({ host: '127.0.0.1', port }, () => server.close((error) => error ? reject(error) : resolve()));
+  });
+});
+
 test('Windows launcher propagates the WorkBuddy AI UI port to child processes', { skip: process.platform !== 'win32' }, () => {
   const launcherPath = path.join(repoRoot, 'scripts', 'win-launcher.js');
   const probe = [
@@ -285,7 +540,8 @@ test('Windows launcher rejects a persisted sibling-profile CDP port', { skip: pr
 test('explicit daemon UI ports never fall through into another profile port', () => {
   const daemon = read('daemon.js');
   assert.match(daemon, /const ALLOW_UI_PORT_FALLBACK = !process\.env\.WBSWITCH_PORT/);
-  assert.match(daemon, /e\.code === 'EADDRINUSE' && ALLOW_UI_PORT_FALLBACK && attempt < 7/);
+  assert.match(daemon, /profileUiPortCandidates\(PROFILE\.id/);
+  assert.match(daemon, /e\.code === 'EADDRINUSE' && attempt \+ 1 < ports\.length/);
 });
 
 test('Windows launcher does not report success when manual injection is not mounted', () => {
@@ -321,6 +577,18 @@ test('Windows launcher gives cold-start instances time before changing CDP ports
   assert.doesNotMatch(launcher, /diagnostics\.every\(\(p\) => p\.hasCommandLine\)/);
 });
 
+test('session module read remains usable when first-run seed persistence fails', () => {
+  const daemon = fs.readFileSync(path.join(repoRoot, 'scripts', 'daemon.js'), 'utf8');
+  const start = daemon.indexOf('function readSessionState()');
+  const end = daemon.indexOf('\nfunction writeSessionState', start);
+  assert.ok(start >= 0 && end > start);
+  const reader = daemon.slice(start, end);
+  assert.match(reader, /try\s*\{[\s\S]*writeWorkbuddySettings\(s\)/);
+  assert.match(reader, /catch \(error\)/);
+  assert.match(reader, /session-seed-persist/);
+  assert.match(reader, /const result = sessBuild\(st, phrases\)/);
+});
+
 test('macOS updater validates a cached/downloaded DMG before mounting it', () => {
   const daemon = read('daemon.js');
   assert.match(daemon, /hdiutil['"],\s*\['imageinfo'/);
@@ -341,13 +609,16 @@ test('Windows launcher scopes process discovery to the active profile and record
   assert.match(launcher, /processDiagnostics/);
 });
 
-test('release scripts package only WorkDaddy and WorkDaddy AI', () => {
+test('release scripts package all four independently branded profiles', () => {
   const win = fs.readFileSync(path.join(repoRoot, 'scripts', 'build-win-zip.sh'), 'utf8');
   const mac = fs.readFileSync(path.join(repoRoot, 'scripts', 'build-mac-dmg.sh'), 'utf8');
   const installer = read('install-win.ps1');
   for (const script of [win, mac]) {
     assert.match(script, /for profile in workbuddy-cn workbuddy-ai/);
-    assert.doesNotMatch(script, /codebuddy-cn|codebuddy-intl/);
+    assert.match(script, /codebuddy-cn/);
+    assert.match(script, /codebuddy-intl/);
+    assert.match(script, /CodeDaddy-CN/);
+    assert.match(script, /CodeDaddy/);
   }
   assert.match(win, /WorkDaddy AI\.lnk|PACKAGE_NAME="WorkDaddy AI"/);
   assert.match(win, /OUT="release\/windows\/WorkDaddy/);
@@ -355,6 +626,24 @@ test('release scripts package only WorkDaddy and WorkDaddy AI', () => {
   assert.match(mac, /Contents\/Resources\/scripts\/daemon\.js/);
   assert.match(win, /BUILD_VERSION="\$VERSION"/);
   assert.match(installer, /\$lnkPath\s*=\s*Join-Path\s+\$desktopDir\s+\(\$productName\s+\+\s+'\.lnk'\)/);
+});
+
+test('macOS DMG fallback layouts pin every branded app beside Applications', () => {
+  const mac = read('build-mac-dmg.sh');
+  assert.match(mac, /codebuddy-cn\) DSSTORE_FALLBACK=.*codedaddy-cn\.DS_Store/);
+  assert.match(mac, /codebuddy-intl\) DSSTORE_FALLBACK=.*codedaddy\.DS_Store/);
+  const layouts = [
+    ['workdaddy.DS_Store', 'WorkDaddy.app'],
+    ['workdaddy-ai.DS_Store', 'WorkDaddy AI.app'],
+    ['codedaddy-cn.DS_Store', 'CodeDaddy CN.app'],
+    ['codedaddy.DS_Store', 'CodeDaddy.app'],
+  ];
+  for (const [name, app] of layouts) {
+    const bytes = fs.readFileSync(path.join(repoRoot, 'scripts', 'assets', 'dmg-layout', name));
+    const utf16be = value => Buffer.from(value, 'utf16le').swap16();
+    assert.ok(bytes.includes(utf16be(app)), `${name} must contain its app item`);
+    assert.ok(bytes.includes(utf16be('Applications')), `${name} must contain Applications`);
+  }
 });
 
 test('Windows installer writes through the console API for PowerShell 5.1 compatibility', () => {
@@ -379,26 +668,24 @@ test('release scripts synchronize daemon version and build id', () => {
   assert.match(win, /staged daemon\.js DAEMON_BUILD_ID/);
   assert.match(mac, /const DAEMON_BUILD_ID = 'release-/);
   assert.match(mac, /产物 daemon\.js 的版本或 Build ID/);
+  assert.match(mac, /PlistBuddy[^\n]+Set :CFBundleShortVersionString \$\{VERSION\}/);
+  assert.match(mac, /PlistBuddy[^\n]+Set :CFBundleVersion \$\{VERSION\}/);
+  assert.doesNotMatch(mac, /VERSION_CODE/);
 });
 
 test('daemon settings writes tolerate transient Windows file locks', () => {
   const daemon = read('daemon.js');
-  const helperStart = daemon.indexOf('function replaceFileWithRetry(');
-  const helperEnd = daemon.indexOf('\n}\n\nfunction writeWorkbuddySettings', helperStart);
-  assert.ok(helperStart >= 0 && helperEnd > helperStart, 'atomic replacement helper must exist');
-  const helper = daemon.slice(helperStart, helperEnd);
-  assert.match(helper, /\.wbs-tmp-\$\{process\.pid\}-\$\{Date\.now\(\)\}-\$\{crypto\.randomBytes\(/);
-  assert.match(helper, /process\.platform === 'win32' \? 80 : 1/);
-  assert.match(helper, /\['EPERM', 'EACCES', 'EBUSY'\]/);
-  assert.match(helper, /sleepSync\(Math\.min\(250, 50 \+ attempt \* 10\)\)/);
-  assert.match(helper, /chmodSync\(file, 0o666\)/);
-  assert.match(helper, /unlinkSync\(tmp\)/);
+  const helper = fs.readFileSync(path.join(repoRoot, 'scripts', 'atomic-file-write.js'), 'utf8');
+  assert.match(helper, /UNKNOWN/);
+  assert.match(helper, /writeFileSync/);
+  assert.match(helper, /renameSync/);
   assert.doesNotMatch(helper, /unlinkSync\(file\)|rmSync\(file\)/);
 
   const settingsStart = daemon.indexOf('function writeWorkbuddySettings(');
   const settingsEnd = daemon.indexOf('\n}\n\nfunction buildAskRuleBlock', settingsStart);
   const appStart = daemon.indexOf('function writeAppConfig(');
   const appEnd = daemon.indexOf('\n}\nfunction acBlock', appStart);
+  assert.match(daemon.slice(settingsStart, settingsEnd), /mkdirSync\(path\.dirname\(file\),\s*\{\s*recursive:\s*true\s*\}\)/);
   assert.match(daemon.slice(settingsStart, settingsEnd), /replaceFileWithRetry\(file/);
   assert.match(daemon.slice(appStart, appEnd), /replaceFileWithRetry\(file/);
   assert.doesNotMatch(daemon.slice(settingsStart, settingsEnd), /file \+ '\\.wbs-tmp'/);
@@ -479,11 +766,20 @@ test('Windows launcher searches app-data roots and versioned WorkBuddy installs'
   assert.match(daemon, /Get-ChildItem[\s\S]*-Recurse/);
 });
 
-test('Windows release package includes the troubleshooting prompt as UTF-8', () => {
+test('Windows launcher selects the Node runtime from an actual daemon or watchdog', () => {
+  const launcher = read('win-launcher.js');
+  const findNode = launcher.slice(launcher.indexOf('function findNode()'), launcher.indexOf('// ---------- 定位 WorkBuddy.exe'));
+  assert.match(findNode, /uniqueNodeProcess\(candidate, DAEMON_SCRIPT\)/);
+  assert.match(findNode, /uniqueNodeProcess\(candidate, WATCHDOG_SCRIPT\)/);
+  assert.match(findNode, /if \(candidates\.length\) return candidates\[0\]/);
+  assert.doesNotMatch(findNode, /hasExistingWatchdogState/);
+});
+
+test('Windows release package excludes the troubleshooting prompt', () => {
   const build = fs.readFileSync(path.join(repoRoot, 'scripts', 'build-win-zip.sh'), 'utf8');
   const installer = fs.readFileSync(path.join(repoRoot, 'scripts', 'win', 'workdaddy.iss'), 'utf8');
-  assert.match(build, /安装失败自主解决提示词\.txt/);
-  assert.match(installer, /Source: "\{#StageRoot\}\\安装失败自主解决提示词\.txt"/);
+  assert.doesNotMatch(build, /cp\s+.*安装失败自主解决提示词/);
+  assert.doesNotMatch(installer, /Source:.*安装失败自主解决提示词/);
   assert.match(build, /Python zipfile/);
   assert.match(build, /ZIP_DEFLATED/);
 });
@@ -542,54 +838,91 @@ test('Windows release packages bundle a pinned Node runtime and build a user-lev
   assert.match(workflow, /-Version \$\{\{ steps\.ver\.outputs\.version \}\}/);
   assert.match(iss, /PrivilegesRequired=lowest/);
   assert.match(iss, /runtime|scripts\\\*/i);
-  assert.match(iss, /install-win\.ps1/);
+  assert.match(iss, /WorkDaddyLauncher\.exe/);
+  assert.doesNotMatch(iss, /install-win\.ps1|launcher-hidden\.vbs|wscript\.exe/i);
+  assert.match(build, /GOOS=windows GOARCH=amd64/);
+  assert.match(workflow, /actions\/setup-go@v5/);
   assert.match(workflow, /(?:Install Inno Setup|安装 Inno Setup)/);
   assert.match(workflow, /build-win-installer\.ps1/);
   assert.match(workflow, /release\/windows\/WorkDaddy-Setup-\*\.exe/);
   assert.match(launcher, /runtime\\node\\node\.exe/);
 });
 
-test('Windows release publishes Setup.exe only and removes temporary ZIP staging', () => {
+test('Windows release publishes paired Setup.exe and portable ZIP artifacts', () => {
   const workflow = fs.readFileSync(path.join(repoRoot, '.github', 'workflows', 'build-win.yml'), 'utf8');
   const installer = read('build-win-installer.ps1');
+  const build = read('build-win-zip.sh');
+  const start = read('Start-WorkDaddy.cmd');
+  const stop = read('Stop-WorkDaddy.cmd');
+  const iss = fs.readFileSync(path.join(repoRoot, 'scripts', 'win', 'workdaddy.iss'), 'utf8');
   const guide = fs.readFileSync(path.join(repoRoot, 'AGENTS.md'), 'utf8');
-  assert.match(workflow, /仅 Setup\.exe/);
-  assert.doesNotMatch(workflow, /release\/windows\/WorkDaddy-\*-win64\.zip/);
-  assert.match(workflow, /确认仅保留 Setup\.exe 发行产物/);
-  assert.match(installer, /ZIP is only an internal staging input/);
+  assert.match(workflow, /WorkDaddy-Portable-\*\.zip/);
+  assert.match(workflow, /WorkDaddy-AI-Portable-\*\.zip/);
+  assert.match(installer, /Move-Item -LiteralPath \$zipPath -Destination \$portable/);
   assert.match(installer, /Remove-Item -LiteralPath \$zipPath/);
-  assert.match(guide, /Windows releases are `Setup\.exe` only/);
-  assert.match(guide, /temporary staging/);
+  assert.match(build, /\$STAGE\/WorkDaddy\.portable/);
+  assert.doesNotMatch(build, /cp scripts\/(?:Install|Uninstall)-WorkDaddy\.cmd "\$STAGE\//);
+  assert.match(start, /WorkDaddyLauncher\.exe/);
+  assert.doesNotMatch(start, /scripts\\launcher\.cmd/);
+  assert.match(stop, /WorkDaddyLauncher\.exe" --stop-lifecycle --app-dir "%~dp0"/);
+  assert.match(build, /cp scripts\/Stop-WorkDaddy\.cmd "\$STAGE\/Stop-WorkDaddy\.cmd"/);
+  assert.doesNotMatch(iss, /Source:.*WorkDaddy\.portable/);
+  assert.match(guide, /WorkDaddy-AI-Portable-<VERSION>\.zip/);
 });
 
-test('Windows Setup stops a verified lifecycle or preserves an authenticated elevated runtime', () => {
+test('portable Windows daemon never checks or applies installer updates', () => {
+  const daemon = read('daemon.js');
+  assert.match(daemon, /IS_PORTABLE_WIN = IS_WIN && fs\.existsSync\(path\.join\(WORKDADDY_DIR_WIN, 'WorkDaddy\.portable'\)\)/);
+  assert.match(daemon, /if \(IS_PORTABLE_WIN && \['\/api\/update-download', '\/api\/update-apply'\]\.includes\(p\)\)/);
+  assert.match(daemon, /if \(!IS_PORTABLE_WIN\) \{\s*setTimeout\(\(\) => \{ checkUpdate\(true\)/);
+  assert.match(daemon, /if \(IS_PORTABLE_WIN\) return Promise\.resolve\(updateState\);/);
+});
+
+test('Windows native launcher refuses to reuse a daemon from another package directory', () => {
+  const launcher = read('win-launcher.js');
+  const daemon = read('daemon.js');
+  assert.match(daemon, /if \(IS_WIN\) status\.appDir = WORKDADDY_DIR_WIN;/);
+  assert.match(launcher, /status\.appDir && sameWindowsPath\(status\.appDir, WORKDADDY_APP_DIR\)/);
+  assert.match(launcher, /if \(status && status\.appDir && !sameWindowsPath\(status\.appDir, WORKDADDY_APP_DIR\)\) \{/);
+});
+
+test('Windows Setup waits for WorkBuddy and stops only a native-verified profile lifecycle', () => {
   const installer = fs.readFileSync(path.join(repoRoot, 'scripts', 'win', 'workdaddy.iss'), 'utf8');
-  const prepare = fs.readFileSync(path.join(repoRoot, 'scripts', 'prepare-win-install.ps1'), 'utf8');
-  const verify = fs.readFileSync(path.join(repoRoot, 'scripts', 'verify-win.cmd'), 'utf8');
   assert.match(installer, /function PrepareToInstall\(var NeedsRestart: Boolean\): String/);
-  assert.match(installer, /ExtractTemporaryFile\('prepare-win-install\.ps1'\)/);
-  assert.match(installer, /ExtractTemporaryFile\('windows-process-boundary\.ps1'\)/);
+  assert.match(installer, /ExtractTemporaryFile\('WorkDaddyLauncher\.exe'\)/);
+  assert.match(installer, /function EnsureWorkBuddyClosed/);
+  assert.match(installer, /--check-workbuddy/);
+  assert.match(installer, /重新检测/);
+  assert.match(installer, /结束进程/);
+  assert.match(installer, /--terminate-workbuddy/);
+  assert.match(installer, /--stop-lifecycle/);
   assert.match(installer, /ewWaitUntilTerminated/);
-  assert.match(prepare, /Stop-VerifiedWorkDaddyLifecycle/);
-  assert.match(prepare, /Get-AuthenticatedWorkDaddyStatus/);
-  assert.match(prepare, /-AllowVersionMismatch/);
-  assert.match(prepare, /exit 10/);
-  assert.match(prepare, /\$privilege = if \(\$principal\.IsInRole/);
-  assert.doesNotMatch(prepare, /Refusing to prepare WorkDaddy installation with elevated privileges/);
-  assert.match(installer, /ResultCode = 5/);
-  assert.match(installer, /ResultCode = 10/);
-  assert.match(installer, /ShouldReplaceRuntime/);
+  assert.match(installer, /ResultCode <> 10/);
+  assert.match(installer, /ResultCode = 11/);
   assert.match(installer, /runtime\\node\\\*/);
-  assert.match(installer, /管理员权限运行的旧版 WorkDaddy/);
-  assert.match(prepare, /WorkDaddy-prepare-install\.log/);
-  assert.match(prepare, /-ExpectedWatchdogScript \(Join-Path \$AppDir 'scripts\\watchdog\.js'\)/);
-  assert.match(verify, /prepare-win-install\.ps1/);
+  assert.match(installer, /无法安全停止 ' \+ ProductName \+ ' 后台进程/);
+  assert.match(installer, /function ConfirmElevatedInstall/);
+  assert.match(installer, /if IsAdmin and not ConfirmElevatedInstall/);
+  assert.match(installer, /MB_YESNO/);
+  assert.match(installer, /IDYES/);
+  assert.match(installer, /if IsAdmin and not ElevatedSessionConfirmed then\s+exit;/);
+  assert.doesNotMatch(installer, /if IsAdminInstallMode then/);
+  assert.match(installer, /当前安装程序是以管理员权限运行的/);
+  assert.match(installer, /仍然继续安装/);
+  assert.match(installer, /runasoriginaluser[^\r\n]*Check: ShouldAutoLaunch/);
+  assert.match(installer, /function ShouldAutoLaunch[\s\S]*Result := not IsAdmin/);
+  assert.match(installer, /普通安装器不会跨权限强行结束/);
+  assert.match(installer, /按 Ctrl\+Shift\+Esc 打开任务管理器/);
+  assert.match(installer, /旧版 ' \+ ProductName \+ ' 的状态文件与实际程序不一致/);
+  assert.match(installer, /不要手动删除 ' \+ ProductName \+ ' 数据目录/);
+  assert.doesNotMatch(installer, /旧版 WorkDaddy 正以管理员权限运行/);
+  assert.doesNotMatch(installer, /prepare-win-install|windows-process-boundary|PowerShell/i);
 });
 
-test('macOS release staging includes the troubleshooting prompt', () => {
+test('macOS release staging excludes the troubleshooting prompt', () => {
   const build = fs.readFileSync(path.join(repoRoot, 'scripts', 'build-mac-dmg.sh'), 'utf8');
-  assert.match(build, /STAGE\/安装失败自主解决提示词\.txt/);
-  assert.match(build, /cat > "\$STAGE\/安装失败自主解决提示词\.txt"/);
+  assert.doesNotMatch(build, /STAGE\/安装失败自主解决提示词\.txt/);
+  assert.doesNotMatch(build, /cat > "\$STAGE\/安装失败自主解决提示词\.txt"/);
 });
 
 test('macOS package launcher keeps WorkBuddy CN and AI CDP ports profile-specific', () => {
@@ -600,22 +933,46 @@ test('macOS package launcher keeps WorkBuddy CN and AI CDP ports profile-specifi
   assert.match(build, /workbuddy-ai\)/);
 });
 
+test('macOS launchers discover renamed WorkBuddy app bundles and wait for slow CDP startup', () => {
+  const relaunch = read('relaunch-with-cdp.sh');
+  const build = fs.readFileSync(path.join(repoRoot, 'scripts', 'build-mac-dmg.sh'), 'utf8');
+  for (const source of [relaunch, build]) {
+    assert.match(source, /WorkBuddy\*\.app/);
+    assert.match(source, /Contents\/MacOS\/Electron/);
+    assert.match(source, /WorkBuddy AI/);
+    assert.match(source, /matches=\(\)/);
+    assert.match(source, /检测到多个/);
+    assert.match(source, /\[ -n "\$APP_BIN" \].*pkill/s);
+    assert.match(source, /choose application with prompt/);
+    assert.match(source, /所选应用不是可用的 WorkBuddy 客户端/);
+    assert.match(source, /等待 60 秒/);
+  }
+  assert.match(relaunch, /workbuddy-target\.json/);
+  assert.match(relaunch, /APP_DISCOVERY_ERROR.*APP_NAME=.*APP_BIN=/s);
+  assert.match(build, /APP_DISCOVERY_ERROR.*APP_NAME=.*APP_BIN=/s);
+});
+
+test('macOS launchers resolve an explicit target configuration before auto-discovery', () => {
+  const relaunch = read('relaunch-with-cdp.sh');
+  const build = fs.readFileSync(path.join(repoRoot, 'scripts', 'build-mac-dmg.sh'), 'utf8');
+  assert.match(relaunch, /workbuddy-target\.js" --resolve --profile=/);
+  assert.match(build, /workbuddy-target\.js" --resolve --profile=/);
+});
+
+test('macOS launchers persist an automatically discovered enterprise target', () => {
+  const relaunch = read('relaunch-with-cdp.sh');
+  assert.match(relaunch, /单个企业客户端自动发现时也要持久化目标/);
+  assert.match(relaunch, /workbuddy-target\.js" --configure --platform darwin/);
+  assert.match(relaunch, /official_name="WorkBuddy"/);
+  assert.match(relaunch, /\[ "\$APP_NAME" != "\$official_name" \]/);
+});
+
 test('macOS package launcher returns focus to the target WorkBuddy and separates AI identity', () => {
   const build = fs.readFileSync(path.join(repoRoot, 'scripts', 'build-mac-dmg.sh'), 'utf8');
   assert.match(build, /activate_target_app\(\)/);
   assert.match(build, /tell application.*APP_NAME.*activate/);
   assert.match(build, /com\.workdaddy\.ai\.launcher/);
   assert.match(build, /manual inject result:[\s\S]*activate_target_app/);
-});
-
-test('troubleshooting prompts keep Sentry reports short and omit raw logs', () => {
-  const prompt = fs.readFileSync(path.join(repoRoot, '安装失败自主解决提示词.txt'), 'utf8');
-  const macBuild = fs.readFileSync(path.join(repoRoot, 'scripts', 'build-mac-dmg.sh'), 'utf8');
-  assert.ok(prompt.length < 3500, 'Windows prompt should stay compact');
-  assert.match(prompt, /报告硬上限 3500 字符/);
-  assert.match(prompt, /不要粘贴完整日志/);
-  assert.match(macBuild, /报告硬上限 3500 字符/);
-  assert.match(macBuild, /不附完整日志/);
 });
 
 test('daemon lock falls back when the data-directory lock is not writable on Windows', () => {
@@ -628,12 +985,21 @@ test('daemon lock falls back when the data-directory lock is not writable on Win
   assert.match(daemon, /releaseDaemonLock[\s\S]*daemonLockPath/);
 });
 
+test('Windows daemon lock validates the owner process instead of trusting a reused PID', () => {
+  const daemon = read('daemon.js');
+  const lockBlock = daemon.slice(daemon.indexOf('function isCurrentWindowsDaemonProcess'), daemon.indexOf('function acquireDaemonLock'));
+  assert.match(lockBlock, /Get-CimInstance Win32_Process -Filter/);
+  assert.match(lockBlock, /filterVerifiedNodeProcesses\(item\.ExecutablePath, __filename/);
+  assert.match(daemon, /if \(IS_WIN\) alive = isCurrentWindowsDaemonProcess\(ownerPid\)/);
+});
+
 test('session ranges use last-modified time and preserve standard WorkBuddy workspaces', () => {
   const daemon = read('daemon.js');
   const inject = read('inject.js');
-  assert.match(daemon, /COALESCE\(last_activity_at, updated_at, created_at\) >=/);
+  assert.match(daemon, /Number\(row\.last_activity_at \?\? row\.updated_at \?\? row\.created_at\) >= rangeMs/);
   assert.match(daemon, /ORDER BY COALESCE\(last_activity_at, updated_at, created_at\) DESC/);
-  assert.match(inject, /sessionsState\.list = \(\(d && d\.sessions\) \|\| \[\]\);/);
+  assert.match(inject, /var nextList = \(d && d\.sessions\) \|\| \[\];/);
+  assert.match(inject, /sessionsState\.list = nextList;/);
   assert.match(inject, /if \(isTaskSessionRecordUI\(s\)\) \{ tasks\.push\(s\); return; \}/);
   assert.match(inject, /fmtHumanTime\(s\.last_activity_at \|\| s\.updated_at \|\| s\.created_at\)/);
 });
@@ -648,54 +1014,91 @@ test('account cards keep the compact three-row layout', () => {
   const script = read('inject.js');
   assert.match(script, /wbs-name-group/);
   assert.match(script, /wbs-secondary-row/);
-  assert.match(script, /剩余积分/);
+  assert.match(script, /剩余<\/span>/);
   assert.match(script, /今日已签到/);
   // 登录有效期展示：国际版也将 token 有效截止时间展示为「有效期至」而非歧义的「登录过期于」
   assert.match(script, /有效期至/);
   assert.doesNotMatch(script, /登录过期于/);
   assert.match(script, /var isUinMode = !a\.phone;/);
   assert.match(script, /var idLbl = a\.phone \? '手机' : \(a\.uin \? 'UIN' : '账号'\)/);
-  assert.match(script, /\.wbs-phone-cell\.wbs-uin-cell\{gap:8px\}/);
-  // 国际版：签到标签不展示；暂存按钮内联进操作栏按钮组第一位（AI 端无 voice-mic-wrap）
-  assert.match(script, /if \(PROFILE_ID === 'workbuddy-ai'\) return '';/);
-  assert.match(script, /function findAiToolbar\(\)/);
+  assert.match(script, /\.wbs-phone-cell\.wbs-uin-cell\{gap:4px\}/);
+  // 国际版：签到标签不展示；新版布局按能力把暂存按钮内联进操作栏按钮组第一位。
+  assert.match(script, /if \(WBS_PROFILE_IS_AI\) return '';/);
+  assert.match(script, /WBS_COMPAT\.findComposerToolbar\(document\)/);
   assert.match(script, /wbs-stash-inline-inline/);
   assert.match(script, /row0\.insertBefore\(stashBtn, row0\.firstChild\)/);
   assert.match(script, /wbs-credit-hidden/);
   assert.match(script, /var expired = isIdentityExpired\(a\)/);
-  assert.match(script, /expired \? '' : '<button class="wbs-icon-btn wbs-acc-switch"/);
-  assert.match(script, /switchBtn\.style\.display = hidden \? 'none' : ''/);
+  // 账号页暂不展示“发起独立会话保持活跃”入口；daemon 接口保留供内部/后续流程使用。
+  assert.doesNotMatch(script, /wbs-growth-activate/);
+  assert.doesNotMatch(script, /api\('\/api\/growth\/activate'/);
+  assert.match(script, /\(a\.authValid === false \? '' : '<button class="wbs-icon-btn wbs-acc-switch"/);
+  assert.match(script, /var invalidAuthBadge = a\.authValid === false/);
+  assert.match(script, /switchBtn\.style\.display = account\.authValid === false \? 'none' : ''/);
   assert.match(script, /height:5px;min-height:5px/);
   assert.match(script, /\.wbs-credit-segment:first-child\{border-radius:3px 0 0 3px\}/);
   assert.match(script, /\.wbs-credit-segment:last-child\{border-radius:0 3px 3px 0\}/);
   assert.match(script, /cursor:default/);
   assert.doesNotMatch(script, /data-tip="' \+ attrTip \+ '" title=/);
-  assert.match(script, /diff <= day/);
-  assert.match(script, /diff <= 3 \* day/);
-  assert.match(script, /diff <= 7 \* day/);
-  assert.match(script, /diff <= 15 \* day/);
-  assert.match(script, /30 \* day/);
-  assert.match(script, /\.wbs-credit-segment\.safe\{background:rgba\(34,197,94,\.78\)/);
-  assert.match(script, /\.wbs-credit-segment\.within30\{background:rgba\(34,197,94,\.62\)/);
-  assert.match(script, /\.wbs-credit-segment\.within15\{background:rgba\(34,197,94,\.46\)/);
-  assert.match(script, /\.wbs-credit-segment\.within7\{background:rgba\(34,197,94,\.32\)/);
-  assert.match(script, /\.wbs-credit-segment\.within3\{background:rgba\(34,197,94,\.20\)/);
-  assert.match(script, /\.wbs-credit-segment\.within1\{background:rgba\(34,197,94,\.10\)/);
-  assert.match(script, /html\.cb-dark \.wbs-credit-segment\.safe\{background:rgba\(126,134,255,\.82\)/);
-  assert.match(script, /html\.cb-dark \.wbs-credit-segment\.within1\{background:rgba\(126,134,255,\.12\)/);
-  assert.match(script, /\.wbs-checkin-tag\.ok\{background:#edf9ef/);
-  assert.match(script, /html\.cb-dark \.wbs-checkin-tag\.ok\{/);
-  assert.match(script, /今日已签到✓/);
+  assert.match(script, /creditOpacity\(row\.days\)/);
+  assert.match(script, /creditOpacity\(segment\.expiresAt/);
+  assert.match(script, /\.wbs-credit-segment,\.wbs-credit-summary-fill\{background:color-mix\(in srgb,var\(--wbs-credit-theme-color,var\(--wbs-primary\)\) calc\(var\(--wbs-credit-alpha,1\) \* 100%\),transparent\)/);
+  ['dark', 'cyber-purple', 'nebula'].forEach((themeId) => {
+    assert.match(script, new RegExp('html\\[data-wbs-theme-id="' + themeId + '"\\][\\s\\S]*--wbs-primary-rgb:127,119,221'));
+  });
+  assert.match(script, /\.wbs-daily-rings,\.wbs-checkin-tag\.ok\{[^}]*background:var\(--wbs-badge-bg\)[^}]*color:var\(--wbs-badge-fg\)/);
+  assert.match(script, /今日签到/);
+  assert.match(script, /function accountStatusTagsHtml\(a\)/);
+  assert.match(script, /function checkinBadgeHtml\(a\)/);
+  assert.match(script, /wbs-model-rate-limit wbs-ck wbs-checkin-tag ok/);
+  assert.match(script, /function setupModelRateLimitPopover\(\)/);
+  assert.match(script, /\.wbs-status-popover\.is-rate-limit/);
+  assert.match(script, /\.wbs-status-popover\.is-rate-limit\{width:500px/);
+  assert.match(script, /\.wbs-status-popover\.is-rate-limit-summary\{width:360px/);
+  assert.match(script, /data-act="model-rate-limit-summary"/);
+  assert.match(script, /function modelRateLimitSummaryPopoverHtml\(accounts\)/);
+  assert.match(script, /showStatusPopover\(summaryButton, modelRateLimitSummaryPopoverHtml\(state\.accounts\)/);
+  assert.match(script, /placement === 'below'/);
+  assert.match(script, /\.wbs-model-rate-limit-summary-row/);
+  assert.match(script, /\.wbs-model-rate-limit-detail b\{white-space:nowrap/);
+  assert.match(script, /wbs-model-rate-limit-model/);
+  assert.match(script, /wbs-model-rate-limit-reset/);
+  assert.doesNotMatch(script, /限流期间可切换其他模型/);
+  assert.match(script, /function fmtDateTimeSeconds\(ts\)/);
+  assert.doesNotMatch(script, /wbs-model-rate-limit[^']*cursor:help/);
+  assert.match(script, /badge \+ dailyRingsHtml\(a\) \+ checkinBadge/);
+  assert.match(script, /if \(!usage \|\| usage\.synced !== true\) return '';/);
+  assert.match(script, /wbs-usage-tag/);
+  assert.match(script, /wbs-usage-tag[^\n]+今日已使用[^\n]+CREDIT_ICON/);
+  assert.match(script, /wbs-usage-tag[^\n]+<b>\x27 \+ fmtCredits\(used\) \+ \x27<\/b>/);
+  assert.match(script, /\.wbs-phone-cell \.wbs-lbl,\.wbs-credit-left \.wbs-lbl\{width:28px\}/);
+  assert.match(script, /if \(!isFinite\(used\) \|\| used <= 0\) return '';/);
+  assert.match(script, /wbs-credit-left/);
+  assert.doesNotMatch(script, /今日已用/);
   assert.doesNotMatch(script, /wbs-token-expired/);
   assert.doesNotMatch(script, /按到期时间排序/);
   assert.doesNotMatch(script, /个额度/);
   assert.doesNotMatch(script, /wbs-checkin-cell/);
 });
 
+test('account cards sort by credit expiry without pinning the current account', () => {
+  const script = read('inject.js');
+  assert.match(script, /state\.current = data\.current;\s*state\.accounts = mergeAccountSnapshot\(previous, data\.accounts \|\| \[\]\);/);
+  // render()：不再把当前账号置顶，统一按积分到期时间升序
+  assert.doesNotMatch(script, /state\.accounts\.sort\(function \(left, right\) \{[\s\S]*left\.uid === state\.current\.uid[\s\S]*right\.uid === state\.current\.uid[\s\S]*return leftIsCurrent \? -1 : 1;[\s\S]*\}\);/);
+  assert.match(script, /function render\(data\) \{[\s\S]*if \(!previous\.length \|\| !state\.open \|\| currentChanged\) sortAccountsByCreditExpiry\(\);/);
+  // sortAccountsByCreditExpiry：去掉当前账号置顶，仅按到期时间 + 稳定序
+  assert.match(script, /function sortAccountsByCreditExpiry\(preserveOrder\) \{[\s\S]*isCurrent:[\s\S]*a\.expiresAt !== b\.expiresAt[\s\S]*a\.expiresAt - b\.expiresAt[\s\S]*a\.index - b\.index/);
+  assert.doesNotMatch(script, /function sortAccountsByCreditExpiry\(preserveOrder\) \{[\s\S]*if \(a\.isCurrent !== b\.isCurrent\) return a\.isCurrent \? -1 : 1;/);
+});
+
 test('quick-phrase layering does not reposition WorkBuddy native chat toolbar', () => {
   const script = read('inject.js');
   assert.match(script, /\.wbs-explore-inline\.wbs-stash-inline-inline\{position:relative;z-index:99999\}/);
-  assert.match(script, /\.wbs-explore-pop\{[^}]*z-index:2147483647/);
+  assert.match(script, /\.wbs-explore-pop\{position:fixed;[^}]*z-index:22/);
+  assert.match(script, /mountPersistentOverlay\(popup\)/);
+  assert.match(script, /html\[data-wbs-theme-id="nebula"\] \.wbs-explore-card\{[^}]*background:color-mix\(in srgb,var\(--wb-bg-popover/);
+  assert.match(script, /html\[data-wbs-theme-id="nebula"\] \.wbs-explore-tip\{[^}]*background:color-mix\(in srgb,var\(--wb-bg-popover/);
   assert.doesNotMatch(script, /_chatMessageBottomToolbarWrapper_\}\{position:relative;z-index:68/);
   assert.doesNotMatch(script, /_chatMessageBottomToolbar_\}\{position:relative;z-index:69/);
   assert.doesNotMatch(script, /_chatMessageBottomToolbarItem_\}\{position:relative;z-index:70/);
@@ -716,39 +1119,46 @@ test('auto-continue keeps the three-second terminal settle window', () => {
 test('robot button decorations remain visible alongside the eye states', () => {
   const script = read('inject.js');
   assert.match(script, /wbs-fab-antenna/);
-  assert.match(script, /wbs-fab-ear wbs-fab-ear-left/);
-  assert.match(script, /wbs-fab-ear wbs-fab-ear-right/);
-  assert.match(script, /\.wbs-fab-ear\{[^}]*width:20px;height:30px[^}]*background:#141416/);
-  assert.match(script, /\.wbs-fab-ear::before\{[^}]*width:12px;height:22px[^}]*background:#141416/);
-  assert.doesNotMatch(script, /\.wbs-fab-ear::before\{[^}]*background:#fff/);
-  assert.match(script, /\.wbs-fab-ear::after\{[^}]*width:4px;height:10px[^}]*background:#141416/);
-  assert.match(script, /wbs-fab-ear-left\{left:-11px;transform:[^}]*rotate\(-8deg\)/);
-  assert.match(script, /wbs-fab-ear-right\{right:-11px;transform:[^}]*rotate\(8deg\)/);
-  assert.match(script, /\.wbs-fab \.click > span:not\(\.wbs-fab-antenna\):not\(\.wbs-fab-ear\)\{display:none\}/);
+  assert.doesNotMatch(script, /wbs-fab-ear/); // 用户 08-30 00:37 要求去掉双耳
+  assert.match(script, /\.wbs-fab-antenna\{[^}]*background:var\(--wbs-robot-shell\)/);
+  assert.match(script, /\.wbs-fab-antenna-dot\{[^}]*background:var\(--wbs-robot-shell\)/);
+  assert.match(script, /#wbs-fab-sleep-light\.sleep-on\{background:rgba\(46,229,157,\.85\)/);
+  assert.match(script, /\.wbs-fab \.click > span:not\(\.wbs-fab-antenna\)\{display:none\}/);
   assert.doesNotMatch(script, /\.wbs-fab \.click span\{display:none\}/);
   assert.match(script, /\.wbs-fab \.click \.button \.speak~\.speak\{display:none\}/);
 });
 
-test('home composer keeps the robot button at the WorkBuddy bottom-right', () => {
+test('robot button anchors to the conversation area bottom-right and snaps right after free dragging', () => {
   const script = read('inject.js');
-  assert.match(script, /\.wb-home-page \[class\*="_topRightSlotStandalone_"\] > div:nth-child\(1\) > div:nth-child\(3\)/);
-  assert.match(script, /fab\.style\.right = '22px';\s*fab\.style\.bottom = '22px';/);
-});
-
-test('WorkBuddy AI welcome composer keeps the robot at the window bottom-right', () => {
-  const script = read('inject.js');
-  assert.match(script, /PROFILE_ID === 'workbuddy-ai'/);
-  assert.match(script, /_topRightSlotStandalone_\"\] > div:nth-child\(1\) > div:nth-child\(2\)/);
-  assert.match(script, /aiHomeComposerCorner/);
-});
-
-test('WorkBuddy AI chat composer anchors the robot when the queue is absent', () => {
-  const script = read('inject.js');
-  assert.match(script, /if \(!target && WBS_PROFILE_IS_AI\)/);
-  assert.match(script, /\.conversation-input-area \.conversation-input \.cr-input-box \.cr-input-container/);
-  assert.match(script, /\.conversation-input-area \.cr-input-container/);
-  assert.match(script, /var air = aiInput\.getBoundingClientRect\(\)/);
-  assert.match(script, /if \(!target\) \{\s*var ma = document\.querySelector\('\[class\*="_input-area-container_"\]/);
+  assert.match(script, /FAB_POSITION_KEY = 'wbs-fab-bottom-v3-' \+ PROFILE_ID/);
+  assert.match(script, /'wbs-fab-bottom-v2-' \+ PROFILE_ID/);
+  assert.match(script, /'wbs-fab-bottom-' \+ PROFILE_ID/);
+  assert.match(script, /raw !== null && raw !== '' && isFinite\(value\)/);
+  assert.match(script, /localStorage\.removeItem\(FAB_RETIRED_POSITION_KEYS\[i\]\)/);
+  // The anchor is the conversation area, not the window.
+  assert.match(script, /WBS_COMPAT\.findConversationArea\(document\)/);
+  assert.match(read('workbuddy-compat.js'), /querySelectorAll\('\.conversation-shell'\)/);
+  assert.match(script, /classList\.toggle\('is-area-hidden', areaHidden\)/);
+  assert.match(script, /function readFabAnchorNode\(\)/);
+  assert.match(script, /function fabAnchorOffsets\(\)/);
+  assert.match(script, /window\.innerWidth - rect\.right\) \+ FAB_EDGE_GAP/);
+  assert.match(script, /window\.innerHeight - rect\.bottom\) \+ FAB_EDGE_GAP/);
+  assert.match(script, /new ResizeObserver\(function \(\) \{ scheduleFabPos\(\); \}\)/);
+  assert.match(script, /ensureFabAnchorObserver\(\)/);
+  assert.match(script, /setPointerCapture\(e\.pointerId\)/);
+  assert.match(script, /FAB_DRAG_THRESHOLD = 6/);
+  assert.match(script, /fabDrag\.startRight - deltaX/);
+  assert.match(script, /fabDrag\.startBottom - deltaY/);
+  assert.match(script, /applyFabPosition\(fab, fabAnchorOffsets\(\)\.right, bottom\)/);
+  assert.match(script, /area && area\.kind === 'new-task' \? FAB_POSITION_KEY \+ '-new-task' : FAB_POSITION_KEY/);
+  assert.match(script, /localStorage\.setItem\(fabPositionKey\(\), String\(Math\.round\(bottom\)\)\)/);
+  assert.match(script, /touchAction = 'none'/);
+  assert.match(script, /is-snapping/);
+  assert.match(script, /cubic-bezier\(\.22,1\.35,\.36,1\)/);
+  const pointerDown = script.slice(script.indexOf("listen(handle, 'pointerdown'"), script.indexOf("listen(handle, 'pointermove'"));
+  assert.match(pointerDown, /e\.stopPropagation\(\)/);
+  assert.doesNotMatch(pointerDown, /e\.preventDefault\(\)/);
+  assert.doesNotMatch(script, /homeComposerCorner|aiHomeComposerCorner|cb-message-queue\.cb-expand/);
 });
 
 test('installers disable login auto-start and clean prior registrations', () => {
@@ -780,6 +1190,19 @@ test('update card keeps the action button stable beside short progress text', ()
   assert.doesNotMatch(script, /也可双击桌面 .* 图标手动启动/);
 });
 
+test('Windows updater stops at the installer prompt after download', () => {
+  const script = read('inject.js');
+  assert.match(script, /var WBS_PLATFORM = __WBS_PLATFORM__/);
+  assert.doesNotMatch(script, /var WBS_PLATFORM = '__WBS_PLATFORM__'/);
+  const injectedWindows = script.replace(/__WBS_PLATFORM__/g, JSON.stringify('win32'));
+  assert.match(injectedWindows, /var WBS_PLATFORM = "win32";/);
+  assert.match(script, /function showWindowsInstallerReady\(prog, btn, card, timer(?:, keepDisabled)?\)/);
+  assert.match(script, /function openWindowsInstallerAfterDownload\(prog, btn, card, timer, resolve, reject\)/);
+  assert.match(script, /appendUpdateLog\(prog, '即将打开安装包…'\)/);
+  assert.match(script, /if \(WBS_PLATFORM === 'win32'\) \{[\s\S]*openWindowsInstallerAfterDownload\(prog, btn, card, timer, resolve, reject\);/);
+  assert.doesNotMatch(script, /下载和校验完成，可以打开安装程序。/);
+});
+
 test('update notes keep the full release text inside the panel scroll area', () => {
   const script = read('inject.js');
   assert.doesNotMatch(script, /\.slice\(0,\s*3\)\.map/);
@@ -796,7 +1219,6 @@ test('auto-continue and session controls are available on Windows and macOS', ()
   assert.match(inject, /var acRow = enhancePane && enhancePane\.querySelector\('\#wbs-ac-row'\)/);
   assert.match(inject, /var AC_SUPPORTED = true/);
   assert.doesNotMatch(inject, /WBS_PLATFORM !== 'win32'/);
-  assert.doesNotMatch(inject, /WBS_PLATFORM === 'win32'\) \{/);
   assert.match(daemon, /platformSupported: true/);
   assert.doesNotMatch(daemon, /const enabled = !IS_WIN/);
   assert.doesNotMatch(daemon, /if \(IS_WIN\) return readAutoContinueState/);
@@ -828,8 +1250,60 @@ test('about page reports the running daemon version instead of stale package met
   assert.ok(aboutStart >= 0 && updateStart > aboutStart);
   const about = daemon.slice(aboutStart, updateStart);
   assert.match(about, /version:\s*DAEMON_VERSION/);
+  assert.match(daemon, /const DAEMON_BASE_WORKDADDY_VERSION = '1\.2\.23'/);
+  assert.match(about, /baseWorkDaddyVersion:\s*PROFILE\.kind === 'workbuddy' \? DAEMON_BASE_WORKDADDY_VERSION : null/);
+  assert.match(daemon, /replace\(\/__WBS_BASE_WORKDADDY_VERSION__\/g, PROFILE\.kind === 'workbuddy' \? DAEMON_BASE_WORKDADDY_VERSION : ''\)/);
   assert.match(about, /packageVersion/);
   assert.doesNotMatch(about, /build\.version = pjson\.version/);
+});
+
+test('cached update metadata is rechecked against the running daemon version', () => {
+  const daemon = read('daemon.js');
+  const checkStart = daemon.indexOf('function checkUpdate(force)');
+  const downloadStart = daemon.indexOf('\nfunction downloadUpdate()', checkStart);
+  assert.ok(checkStart >= 0 && downloadStart > checkStart);
+  const checkUpdate = daemon.slice(checkStart, downloadStart);
+  assert.match(checkUpdate, /const cachedLatest = String\(c\.latest \|\| ''\)\.replace\(\/\^v\//);
+  assert.match(checkUpdate, /updateState\.hasUpdate = semverCompare\(cachedLatest, DAEMON_VERSION\) > 0/);
+  assert.doesNotMatch(checkUpdate, /updateState\.hasUpdate = !!c\.hasUpdate/);
+});
+
+test('update release selection uses the highest source version and a packaged asset as tie-breaker', () => {
+  const daemon = read('daemon.js');
+  const checkStart = daemon.indexOf('function checkUpdate(force)');
+  const downloadStart = daemon.indexOf('\nfunction downloadUpdate()', checkStart);
+  const checkUpdate = daemon.slice(checkStart, downloadStart);
+  assert.match(checkUpdate, /const attempts = order\.map/);
+  assert.match(checkUpdate, /return Promise\.all\(attempts\)/);
+  const start = daemon.indexOf('function semverCompare');
+  const end = daemon.indexOf('\n// 检查更新：', start);
+  assert.ok(start >= 0 && end > start);
+  const context = {};
+  vm.runInNewContext(daemon.slice(start, end) + '\nthis.selectBestUpdateCandidate = selectBestUpdateCandidate;', context);
+  const select = context.selectBestUpdateCandidate;
+  assert.equal(typeof select, 'function');
+  assert.equal(select([
+    { source: 'github', order: 0, latest: '1.2.4', asset: { name: 'WorkDaddy-1.2.4-win64.zip' } },
+    { source: 'gitee', order: 1, latest: '1.2.5', asset: { name: 'WorkDaddy-Setup-1.2.5.exe' } },
+  ]).source, 'gitee');
+  assert.equal(select([
+    { source: 'github', order: 0, latest: '1.2.5', asset: null },
+    { source: 'gitee', order: 1, latest: '1.2.5', asset: { name: 'WorkDaddy-Setup-1.2.5.exe' } },
+  ]).source, 'gitee');
+});
+
+test('about page clears stale update UI when no newer version exists', () => {
+  const inject = read('inject.js');
+  const checkStart = inject.indexOf('function checkForUpdate()');
+  const logStart = inject.indexOf('\n    function updateLogTimestamp()', checkStart);
+  assert.ok(checkStart >= 0 && logStart > checkStart);
+  const checkForUpdate = inject.slice(checkStart, logStart);
+  assert.match(checkForUpdate, /tab\.classList\.remove\('wbs-tab-dot'\)/);
+  assert.match(checkForUpdate, /card\.style\.display = 'none'/);
+  assert.ok(
+    checkForUpdate.indexOf("classList.remove('wbs-tab-dot')") < checkForUpdate.indexOf('if (!d || !d.hasUpdate)'),
+    'stale update indicators must be cleared before returning'
+  );
 });
 
 test('update failures preserve stage, attempt id, and apply log details for feedback', () => {
@@ -891,7 +1365,7 @@ test('DevTools proxy uses the same persisted CDP port fallback as its URL endpoi
   const daemon = read('daemon.js');
   assert.match(daemon, /const upstreamPort = cdp\.port \|\| readCdpPortFile\(\) \|\| CDP_PORT_HINT \|\| 9222/);
   assert.match(daemon, /devtoolsPort = cdp\.port \|\| readCdpPortFile\(\) \|\| CDP_PORT_HINT \|\| 9222/);
-  assert.match(daemon, /uid\.length > 200.*\[\\\\\/\\0\]/);
+  assert.match(daemon, /\^\[A-Za-z0-9_\-\]\{1,128\}\$/);
 });
 
 test('automatic updates use the GitHub asset digest and fail closed without one', () => {
@@ -915,12 +1389,15 @@ test('update downloads use a unique partial file before atomically promoting the
 test('account export asks for a non-empty password and import supports an optional password', () => {
   const daemon = read('daemon.js');
   const inject = read('inject.js');
-  assert.match(daemon, /password.*不能为空|导出密码不能为空/);
-  assert.match(daemon, /randomBytes\(16\)/);
+  const secureTransfer = read('secure-transfer.js');
+  assert.match(secureTransfer, /密码不能为空/);
+  assert.match(secureTransfer, /randomBytes\(16\)/);
   assert.match(daemon, /version:\s*2/);
   assert.match(daemon, /EXPORT_PASSPHRASE/);
-  assert.match(inject, /导出账号.*密码/);
-  assert.match(inject, /导入密码可留空/);
+  assert.match(daemon, /const authRecord = parseAuthJson\(j\)/);
+  assert.match(daemon, /suppliedUid !== authRecord\.uid && suppliedUid !== authRecord\.accountId/);
+  assert.match(inject, /title:\s*'导出账号'[\s\S]*requirePassword:\s*true/);
+  assert.match(inject, /旧版导出文件可留空/);
   assert.match(inject, /type="password"/);
 });
 
@@ -964,14 +1441,181 @@ test('automatic session copy includes workspace-only rules when the initial plan
   assert.match(daemon, /GET' && p === '\/api\/sessions\/auto-copy\/status'/);
   assert.match(daemon, /getAutoCopyMapping\(DATA_DIR, lineageId, targetUid\)/);
   assert.match(daemon, /getAutoCopySessionMembers\(DATA_DIR, lineageId, targetUid\)/);
-  assert.match(daemon, /const canonicalId = candidates\[0\]\.id/);
+  assert.match(daemon, /const existing = candidates\.find\(/);
   assert.match(daemon, /const sourceRules = sourceUid \? getAutoCopyRules\(DATA_DIR, sourceUid\)/);
-  assert.match(daemon, /hasSourceAutoCopyRules/);
+  assert.match(daemon, /shouldStartAutoCopyJob\(sourceRules, hasPendingAutoCopyTo\(sourceUid\)\)/);
   assert.match(daemon, /hasPendingAutoCopyTo\(uid\)/);
-  assert.match(daemon, /startAutoCopyJob\(sourceUid, uid, autoCopyPlan\)/);
+  assert.match(daemon, /startAutoCopyJob\(sourceUid, uid, \[\]/);
+  assert.match(daemon, /copySessionRecord\(src, targetUid/);
+  assert.match(daemon, /sessionSync\.compareSnapshots\(left, right\)/);
+  assert.match(daemon, /ensureAutoCopySessions\(DATA_DIR, source, missingLineageIds, \{ enabled: !rules\.allSessions \}\)/);
   assert.match(inject, /data-auto-kind="' \+ kind \+ '"/);
   assert.match(inject, /autoCopyButton\('workspace'/);
   assert.match(inject, /autoCopyButton\('session'/);
+});
+
+test('automatic session copy filters clean sessions before target queries and snapshot work', () => {
+  const daemon = read('daemon.js');
+  const inject = read('inject.js');
+  assert.match(daemon, /const dirtyIndex = (?:getSessionDirtyIndex\(\)|typeof getSessionDirtyIndex === 'function'[\s\S]*?getSessionDirtyIndex\(\))[\s\S]*const dirtyRows = selectedRows\.filter\(\(\) => false\);[\s\S]*for \(const row of selectedRows\)[\s\S]*dirtyIndex\.shouldSync\(source, row\.id\)[\s\S]*mappingSourceRevisionMatches/);
+  assert.match(daemon, /const SESSION_DIRTY_FILE = (?:path\.join\(DATA_DIR, 'session-dirty\.json'\)|typeof DATA_DIR !== 'undefined'[\s\S]*?session-dirty\.json)/);
+  assert.match(daemon, /POST' && p === '\/api\/sessions\/dirty'/);
+  assert.match(daemon, /finishAutoDirty\(targetId, changed\);/);
+  assert.match(inject, /function sessionCopyIsNoop\(job\)/);
+  assert.match(inject, /if \(sessionCopyIsNoop\(job\)\) \{[\s\S]*closeSessionCopyNotice\(\);/);
+  assert.match(inject, /createSessionDirtyTracker\(sendSessionDirtyEvents\)/);
+  assert.match(inject, /sessionDirtyTracker\.baseline\(records\)/);
+});
+
+test('session copy-all is a separate override with a distinct toggle and hidden row controls', () => {
+  const daemon = read('daemon.js');
+  const inject = read('inject.js');
+  assert.match(daemon, /POST' && p === '\/api\/sessions\/auto-copy-all'/);
+  assert.match(daemon, /rules\.allSessions/);
+  assert.match(inject, /id="wbs-sess-auto-all"/);
+  const filters = inject.slice(inject.indexOf('<div class="wbs-sess-filters">'), inject.indexOf('<div class="wbs-sess-toolbar">'));
+  assert.match(filters, /id="wbs-sess-account-select"[\s\S]*id="wbs-sess-size-seg"[\s\S]*id="wbs-sess-range-seg"/);
+  assert.match(inject, /<div class="wbs-sess-toolbar">[\s\S]*id="wbs-sess-auto-all"[\s\S]*id="wbs-sess-batch"/);
+  assert.doesNotMatch(filters, /wbs-sess-auto-all|1073741824|524288000|wbs-sess-size-select/);
+  assert.equal((filters.match(/<div\b/g) || []).length, (filters.match(/<\/div>/g) || []).length);
+  assert.match(inject, /\.wbs-sess-filters\{[^}]*flex-wrap:nowrap[^}]*overflow-x:auto/);
+  assert.match(inject, /id="wbs-sess-import"[\s\S]*id="wbs-sess-count"/);
+  assert.match(inject, /id="wbs-sess-auto-all"[^>]*role="checkbox"[^>]*aria-checked="false"/);
+  assert.match(inject, /wbs-sess-auto-all-box/);
+  assert.match(inject, /getAttribute\('aria-checked'\)/);
+  assert.match(inject, /\.wbs-sess-auto-all\{display:inline-flex/);
+  assert.doesNotMatch(inject, /wbs-sess-auto-all-switch/);
+  assert.match(inject, /自动同步所有会话/);
+  assert.doesNotMatch(inject, /自动复制所有会话|会话复制完成|正在复制已标记会话/);
+  assert.match(inject, /同步选中到其他账号/);
+  assert.match(inject, /<span>同步<\/span>/);
+  assert.match(inject, /复制选中快捷短语/);
+  assert.match(inject, /sessionsState\.autoCopyAll/);
+  assert.match(inject, /if \(sessionsState\.autoCopyAll \|\| !canEditAutoCopy\(uid\)\) return ''/);
+  assert.match(inject, /\/api\/sessions\/auto-copy-all/);
+  assert.match(inject, /\.wbs-sess-summary-tag\{[^}]*border:0[^}]*background:transparent/);
+});
+
+test('first panel open presents the session sync initialization modal once per profile', () => {
+  const inject = read('inject.js');
+  assert.match(inject, /WBS_INITIAL_AUTO_COPY_ALL_KEY = 'workdaddy\.initial\.autoCopyAllSessions\.' \+ PROFILE_ID/);
+  assert.match(inject, /function initialAutoCopyAllSeen\(\)[\s\S]*localStorage\.getItem\(WBS_INITIAL_AUTO_COPY_ALL_KEY\) === '1'/);
+  assert.match(inject, /function openInitialAutoCopyAllModal\(\)[\s\S]*id = 'wbs-initial-auto-copy-all-mask'/);
+  assert.match(inject, /切换账号自动同步所有会话[\s\S]*data-initial-auto-copy-all checked/);
+  assert.match(inject, /api\('\/api\/sessions\/auto-copy-all'[\s\S]*JSON\.stringify\(\{ enabled: enabled \}\)/);
+  assert.match(inject, /localStorage\.setItem\(WBS_INITIAL_AUTO_COPY_ALL_KEY, '1'\)/);
+  assert.match(inject, /newlyOpened && CAPS\.sessions\) setBuildTimeout\(function \(\) \{ if \(state\.open\) openInitialAutoCopyAllModal\(\); \}, 0\)/);
+  assert.match(inject, /\.wbs-initial-sync-modal\{[^}]*width:380px/);
+});
+
+test('session auto-copy plans preserve physical source rows while list APIs deduplicate display', () => {
+  const daemon = read('daemon.js');
+  const lib = read('lib.js');
+  assert.match(lib, /function dedupeAutoCopySessionRows\(rows, lineagesByUid, branchesByUid/);
+  assert.match(lib, /const allLineages = \{\}/);
+  assert.match(daemon, /rows\.filter\(/);
+  assert.match(daemon, /dedupeAutoCopySessionRows\(rows, lineagesByUid, branchesByUid\)/);
+  assert.match(daemon, /const DAEMON_VERSION = '\d+\.\d+\.\d+'/);
+});
+
+test('session pane restores and renders persistent auto-copy progress', () => {
+  const daemon = read('daemon.js');
+  const inject = read('inject.js');
+  assert.match(daemon, /GET' && p === '\/api\/sessions\/auto-copy\/active'/);
+  assert.match(daemon, /function activeAutoCopyJob\(targetUid = ''\)/);
+  assert.match(inject, /id="wbs-sess-copy-progress"/);
+  assert.match(inject, /function renderSessionCopyProgress\(job\)/);
+  assert.match(inject, /if \(!active && job\.status !== 'error'\) \{ box\.hidden = true; return; \}/);
+  assert.match(inject, /\/api\/sessions\/auto-copy\/active/);
+  assert.match(inject, /aria-valuenow/);
+  assert.match(inject, /\.wbs-sess-copy-progress\{/);
+  assert.match(inject, /html\.cb-dark \.wbs-sess-copy-progress/);
+  assert.doesNotMatch(inject, /wbs-session-copy-count["']/);
+  assert.doesNotMatch(inject, /wbs-sess-copy-count["']/);
+});
+
+test('account switching shows a compact copy notice and defers conflict feedback until completion', () => {
+  const daemon = read('daemon.js');
+  const inject = read('inject.js');
+  assert.match(daemon, /branched: branched && changed/);
+  assert.match(daemon, /conflicts: 0/);
+  assert.match(daemon, /job\.status = job\.conflicts \? 'conflict'/);
+  assert.match(daemon, /failedItems: 0/);
+  assert.match(daemon, /sourceName: String\(accountLabels\.sourceName/);
+  assert.match(daemon, /targetName: String\(accountLabels\.targetName/);
+  assert.match(daemon, /sourceName: job\.sourceName/);
+  assert.match(daemon, /targetName: job\.targetName/);
+  assert.match(daemon, /details: Array\.isArray\(job\.details\)/);
+  assert.match(daemon, /changed \? 'copied' : 'skipped'/);
+  assert.match(inject, /wbs-session-copy-notice/);
+  assert.match(inject, /function pollSessionCopyNotice\(jobId, accountName\)/);
+  assert.match(inject, /sessionCopySummaryText\(job\)/);
+  assert.match(inject, /return '同步 ' \+ \(Number\(job && job\.copied\) \|\| 0\) \+/);
+  assert.doesNotMatch(inject, /return '同步 ' \+ \(Number\(job && job\.copied\) \|\| 0\) \+ ' · 跳过 '/);
+  assert.match(inject, /会话同步完成，已保留分叉/);
+  assert.match(inject, /会话同步明细/);
+  assert.match(inject, /会话同步结果筛选/);
+  assert.match(inject, /正在同步已标记会话/);
+  assert.match(inject, /var countdownSeconds = copiedCount \|\| failedCount \? 5 : 3;/);
+  assert.match(inject, /setBuildTimeout\(closeSessionCopyNotice, countdownSeconds \* 1000\)/);
+  assert.match(inject, /sessionCopyNoticeChecked/);
+  assert.match(inject, /sessionCopyNoticeActiveAttempts < 10/);
+  assert.match(inject, /data-session-copy-details/);
+  assert.match(inject, /秒后自动关闭/);
+  assert.match(inject, /wbs-session-copy-details-modal/);
+  assert.match(inject, /data-session-copy-tab/);
+  assert.match(inject, /wbs-session-copy-detail-tabs/);
+  assert.match(inject, /wbs-model-tabs wbs-session-copy-detail-tabs/);
+  assert.doesNotMatch(inject, /\{ id: 'skipped', label: '跳过'/);
+  assert.match(inject, /grid-template-rows:auto auto minmax\(0,1fr\) auto/);
+  assert.match(inject, /sourceLabel = sessionCopyAccountLabel/);
+  assert.match(inject, /\.wbs-session-copy-status'\)\.hidden = !active/);
+  assert.match(inject, /setBuildTimeout\(pollActiveSessionCopyNotice, 250\)/);
+  assert.match(inject, /renderer before the daemon enqueues/);
+  assert.match(inject, /html\.cb-dark \.wbs-session-copy-notice/);
+});
+
+test('new profiles initialize with the light theme without overwriting saved themes', () => {
+  const daemon = read('daemon.js');
+  assert.match(daemon, /if \(!fs\.existsSync\(curFile\)\) \{[\s\S]*JSON\.stringify\(\{ id: 'default'/);
+  assert.match(daemon, /首次初始化：默认主题 -> 浅色主题（default）/);
+  assert.doesNotMatch(daemon, /首次初始化：默认主题 -> WorkDaddy 壁纸主题（nebula）/);
+});
+
+test('session conflict reset is retired and details stay at the left', () => {
+  const daemon = read('daemon.js');
+  const inject = read('inject.js');
+  const route = daemon.slice(daemon.indexOf("if (req.method === 'POST' && p === '/api/sessions/auto-copy/reset')"));
+  assert.match(route.slice(0, 300), /json\(res, 410/);
+  assert.doesNotMatch(inject, /data-session-copy-reset|sessionCopyResetError/);
+  assert.match(inject, /会话已分叉，已保留双方内容/);
+  assert.match(inject, /\.wbs-session-copy-actions\{[^}]*justify-content:flex-start/);
+});
+
+test('credit expiry summary keeps per-account nodes and reuses the compact usage segment', () => {
+  const inject = read('inject.js');
+  const summaryStart = inject.indexOf('function setupCreditSummary()');
+  const summaryEnd = inject.indexOf('function openOfficialGrowthCenter()', summaryStart);
+  const summary = inject.slice(summaryStart, summaryEnd);
+  assert.match(inject, /function creditSummaryTip\(segment\)/);
+  assert.match(inject, /segments:\s*\[\]/);
+  assert.match(summary, /row\.segments/);
+  assert.match(summary, /class="wbs-credit-segment"/);
+  assert.match(summary, /listen\(popup, 'mouseover'/);
+
+  const modalStart = inject.indexOf('<div class="wbs-usage-tabs">');
+  const modalTabs = inject.slice(modalStart, modalStart + 280);
+  assert.ok(modalTabs.indexOf('data-usage-tab="credit"') < modalTabs.indexOf('data-usage-tab="token"'));
+  assert.match(modalTabs, /class="active" data-usage-tab="credit"/);
+  assert.match(inject, /<div data-usage-pane="token" hidden>/);
+  assert.match(inject, /<div data-usage-pane="credit">/);
+  assert.match(inject, /if \(mask\.querySelector\('\[data-usage-tab\]\.active'\).*loadCredits\(\); else load\(\);/);
+  assert.match(inject, /class="wbs-usage-segment wbs-sess-seg" id="wbs-sess-range-seg"/);
+  assert.match(inject, /:is\(\.wbs-sess-time-filter,\.wbs-sess-size-filter\) \.wbs-sess-seg\{[^}]*flex:1 1 auto[^}]*width:auto/);
+  assert.match(inject, /\.wbs-sess-account-filter\{[^}]*flex:0 1 150px/);
+  assert.match(inject, /\.wbs-sess-seg button\{[^}]*flex:1 1 0[^}]*min-width:0/);
+  assert.match(inject, /\.wbs-credit-tip-account\{[^}]*color:var\(--wb-icon-tertiary[^}]*font-size:10px/);
+  assert.match(inject, /\.wbs-status-popover\.is-credit\{[^}]*height:auto[^}]*max-height:calc\(100vh - 16px\)/);
 });
 
 test('session summary counts effective sessions and models tab only exposes sanitized model APIs', () => {
@@ -1024,10 +1668,11 @@ test('session summary counts effective sessions and models tab only exposes sani
   assert.match(inject, /data-model-tab="mine">备选模型/);
   assert.match(inject, /data-model-import=/);
   assert.match(inject, /\/api\/models\/import/);
-  assert.match(inject, /签到请求完成后再查询积分/);
+  assert.match(inject, /workdaddy:accounts-updated/);
   assert.match(inject, /fetchCreditsForAccounts\(\);/);
-  assert.match(read('lib.js'), /function checkinDisplayValue\(record, today, pending\)/);
-  assert.match(daemon, /checkin: checkinDisplayValue\(c, today, checkinPending\)/);
+  assert.match(read('lib.js'), /function checkinDisplayValue\(record, today\)/);
+  assert.match(daemon, /CREDIT_USAGE_STORE\.listDailyCheckins/);
+  assert.match(daemon, /checkin: checkinDisplayValue\(checked, today\)/);
   assert.doesNotMatch(inject, /id="wbs-model-refresh"/);
   assert.match(inject, /wbs-model-group-title/);
   assert.match(inject, /delete-official/);

@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 3,
+  "id": "growth-one-click-current-full",
+  "revision": 4,
+  "name": "一键完成当前账号成长计划（含完全访问授权）",
+  "description": "在安全版基础上，遇到 WorkBuddy 自动化创建时的“完全访问”确认会主动勾选风险提示并授权。仅用于你明确接受自动化完全访问权限的情形；自动化内容固定为只回复 OK，不调用工具。执行时优先切到 Hy4 限时免费模型；检测到服务端计数后立即停止剩余生成，以降低 Token 消耗。新增「分享一个技能给好友」任务：只点击复制链接到剪贴板，不会向好友发送消息。",
+  "enabled": true,
+  "trigger": {
+    "type": "manual",
+    "types": [],
+    "oncePerNavigation": true
+  },
+  "schedule": {
+    "type": "manual"
+  },
+  "variables": {},
+  "steps": [
+    {
+      "op": "growth.complete",
+      "stopAfterSend": true,
+      "maxActionsPerTask": 10,
+      "pollDelayMs": 2000,
+      "saveAs": "growthResult",
+      "allowFullAccessConfirm": true,
+      "allowExpertTeamConfirm": true,
+      "model": "hy4free",
+      "removeActivitySessions": true
+    }
+  ],
+  "onSuccess": [],
+  "onFailure": []
+}

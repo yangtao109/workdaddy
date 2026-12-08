@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# WorkDaddy Windows 安装暂存脚本（在 macOS/Linux/Windows Git Bash 上运行）
-# 产出的是供 build-win-installer.ps1 消费的临时 ZIP；Windows 正式发行只交付 Setup.exe，
-# 安装器完成后会删除该暂存 ZIP，旧 ZIP 仅由更新器兼容读取历史版本。
+# WorkDaddy Windows 安装/便携包 staging（在 macOS/Linux/Windows Git Bash 上运行）。
+# build-win-installer.ps1 使用 ZIP 编译 Setup.exe，成功后将 ZIP 发布为 Portable。
 # 可选：内置 node_modules/ws（面板 DevTools 代理依赖；无则代理功能降级，其余功能不受影响）
 set -euo pipefail
 
@@ -40,20 +39,18 @@ if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
 fi
 PROFILE="${WORKDADDY_BUILD_PROFILE:-}"
 if [ -z "$PROFILE" ]; then
-  for profile in workbuddy-cn workbuddy-ai; do
+  for profile in workbuddy-cn workbuddy-ai codebuddy-cn codebuddy-intl; do
     WORKDADDY_BUILD_PROFILE="$profile" bash "$0"
   done
   exit 0
 fi
 case "$PROFILE" in
   workbuddy-ai) PACKAGE_NAME="WorkDaddy AI"; OUT="release/windows/WorkDaddy-AI-${VERSION}-win64.zip" ;;
-  *) PROFILE="workbuddy-cn"; PACKAGE_NAME="WorkDaddy"; OUT="release/windows/WorkDaddy-${VERSION}-win64.zip" ;;
+  codebuddy-cn) PACKAGE_NAME="CodeDaddy CN"; OUT="release/windows/CodeDaddy-CN-${VERSION}-win64.zip" ;;
+  codebuddy-intl) PACKAGE_NAME="CodeDaddy"; OUT="release/windows/CodeDaddy-${VERSION}-win64.zip" ;;
+  workbuddy-cn) PACKAGE_NAME="WorkDaddy"; OUT="release/windows/WorkDaddy-${VERSION}-win64.zip" ;;
+  *) echo "未知 profile: $PROFILE" >&2; exit 2 ;;
 esac
-
-if [ ! -f scripts/apply-update.vbs ]; then
-  echo "错误：关键文件 scripts/apply-update.vbs 缺失，无法生成 Windows 更新包" >&2
-  exit 2
-fi
 
 echo "==> profile: ${PROFILE}"
 echo "==> 版本: ${VERSION}"
@@ -64,10 +61,23 @@ echo "==> 产物: ${OUT}"
 # WORKDADDY_NODE_ARCHIVE 指向预下载压缩包以支持离线/受限网络构建。
 NODE_VERSION="${WORKDADDY_NODE_VERSION:-22.23.1}"
 NODE_ARCHIVE="node-v${NODE_VERSION}-win-x64.zip"
-NODE_URL="https://nodejs.org/dist/v${NODE_VERSION}/${NODE_ARCHIVE}"
+NODE_URL="${WORKDADDY_NODE_URL:-https://npmmirror.com/mirrors/node/v${NODE_VERSION}/${NODE_ARCHIVE}}"
 NODE_SHA256="7df0bc9375723f4a86b3aa1b7cc73342423d9677a8df4538aca31a049e309c29"
 NODE_CACHE="${WORKDADDY_NODE_CACHE:-$DIR/release/.cache}"
 mkdir -p "$NODE_CACHE"
+
+# 正式 Windows 入口是自包含原生 EXE。它负责标准权限、单实例、原生对话框和
+# 精确进程检测；普通启动不再经过 cmd/vbs/PowerShell/CIM。
+GO_BIN="${WORKDADDY_GO:-go}"
+if ! command -v "$GO_BIN" >/dev/null 2>&1 && [ ! -x "$GO_BIN" ]; then
+  echo "错误：缺少 Go 1.24+（可设置 WORKDADDY_GO 指向 go.exe）" >&2
+  exit 2
+fi
+NATIVE_LAUNCHER="$NODE_CACHE/WorkDaddyLauncher.exe"
+echo "==> 编译原生 Windows 启动器"
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 "$GO_BIN" build -trimpath \
+  -ldflags '-s -w -H=windowsgui' -o "$NATIVE_LAUNCHER" ./scripts/windows-native/main.go
+test -s "$NATIVE_LAUNCHER"
 NODE_ARCHIVE_PATH="${WORKDADDY_NODE_ARCHIVE:-$NODE_CACHE/$NODE_ARCHIVE}"
 if [ ! -f "$NODE_ARCHIVE_PATH" ]; then
   echo "==> 下载 Node.js v${NODE_VERSION} Windows x64 运行时"
@@ -98,33 +108,65 @@ if [ ! -d scripts/node_modules/ws ]; then
   rm -rf "$TMPNODE"
 fi
 
-# 2) 内置资产（官方壁纸 + nebula 主题，单一来源：WorkDaddy.app/Contents/Resources/scripts/builtin）
-#    仓库 scripts/ 本身不含 builtin，必须从 app 打包产物复制，否则 Windows 面板会显示「暂无官方壁纸」
-BUILTIN_SRC="$DIR/WorkDaddy.app/Contents/Resources/scripts/builtin"
-if [ -d "$BUILTIN_SRC" ]; then
-  echo "==> 内置资产 builtin -> scripts/builtin（$(find "$BUILTIN_SRC/wallpapers" -name '*.webp' | wc -l | tr -d ' ') 张壁纸 + 主题）"
-  mkdir -p scripts/builtin
-  cp -R "$BUILTIN_SRC/." scripts/builtin/
-else
-  echo "==> 警告: 未找到内置资产 $BUILTIN_SRC（无 WorkDaddy.app？），打包将不含官方壁纸/主题"
+# 2) 内置资产（官方壁纸 + nebula 主题）。Windows 安装包必须自带这些文件，
+#    否则首次启动无法初始化 themes/wallpapers，面板会永久显示「暂无官方壁纸」。
+#    优先使用 staging/源码目录，其次使用仓库内的 macOS app 壳；显式工作目录
+#    兼容从外部 app 产物构建。缺失或为空时硬失败，禁止生成坏包。
+has_builtin_assets() {
+  [ -f "$1/nebula/theme.json" ] && [ -d "$1/wallpapers" ]
+}
+BUILTIN_SRC="$DIR/scripts/builtin"
+if ! has_builtin_assets "$BUILTIN_SRC"; then
+  BUILTIN_SRC="$DIR/WorkDaddy.app/Contents/Resources/scripts/builtin"
 fi
+if ! has_builtin_assets "$BUILTIN_SRC" && [ -n "${WBSWITCH_DIR:-}" ]; then
+  BUILTIN_SRC="$WBSWITCH_DIR/WorkDaddy.app/Contents/Resources/scripts/builtin"
+fi
+if ! has_builtin_assets "$BUILTIN_SRC"; then
+  echo "错误：未找到内置资产（需要 builtin/nebula/theme.json 和 builtin/wallpapers）" >&2
+  exit 2
+fi
+WALLPAPER_COUNT="$(find "$BUILTIN_SRC/wallpapers" -type f -name '*.webp' | wc -l | tr -d '[:space:]')"
+if [ "${WALLPAPER_COUNT:-0}" -le 0 ]; then
+  echo "错误：内置官方壁纸为空：$BUILTIN_SRC/wallpapers" >&2
+  exit 2
+fi
+echo "==> 内置资产来源: ${BUILTIN_SRC}（${WALLPAPER_COUNT} 张壁纸 + 主题）"
+WALLPAPER_OVERRIDE="$DIR/scripts/builtin-overrides/wallpaper-06.webp"
 
-# 3) 打包：staging 目录，把两个顶层入口文件 + scripts/ 一起打进 zip 根（解压即见一键安装/启动）
+# 3) 打包：顶层只保留免安装启动入口和便携标记；安装请使用 Setup.exe。
 #    注意 apply-update.ps1 复用本结构（需 zip 内存在 scripts\daemon.js 做 srcRoot 判定）
 STAGE="$(mktemp -d)"
 # 清理旧的同名输出（zip 打开 w 模式会覆盖，因此 rm 仅兜底已存在的旧文件；失败不再中断打包）
 if [ -f "$OUT" ]; then
   rm -f "$OUT" || true
 fi
-# 3.1) 顶层入口（zip 根）：Install-WorkDaddy.cmd / Start-WorkDaddy.cmd
-cp scripts/Install-WorkDaddy.cmd "$STAGE/Install-WorkDaddy.cmd"
+# 3.1) 顶层入口与标记只存在于 ZIP，Inno Setup 只安装 scripts/ 和原生启动器。
 cp scripts/Start-WorkDaddy.cmd "$STAGE/Start-WorkDaddy.cmd"
-# 3.1a) Windows 故障排查提示词（供用户在安装失败时交给修复 agent）
-if [ -f "$DIR/安装失败自主解决提示词.txt" ]; then
-  cp "$DIR/安装失败自主解决提示词.txt" "$STAGE/安装失败自主解决提示词.txt"
-fi
+cp scripts/Stop-WorkDaddy.cmd "$STAGE/Stop-WorkDaddy.cmd"
+printf 'portable\n' > "$STAGE/WorkDaddy.portable"
 # 3.2) scripts\ 本体（含 node_modules/ws、builtin）
 cp -R scripts "$STAGE/scripts"
+# 内置资产直接写入 staging，避免修改源码树，也确保最终 ZIP/Setup.exe 一定包含它们。
+rm -rf "$STAGE/scripts/builtin"
+mkdir -p "$STAGE/scripts/builtin"
+cp -R "$BUILTIN_SRC/." "$STAGE/scripts/builtin/"
+# The asset fallback may be an older app shell; always use current task presets.
+mkdir -p "$STAGE/scripts/builtin/automations"
+cp scripts/builtin/automations/*.json "$STAGE/scripts/builtin/automations/"
+if [ -f "$WALLPAPER_OVERRIDE" ]; then
+  mkdir -p "$STAGE/scripts/builtin/wallpapers" "$STAGE/scripts/builtin/nebula"
+  cp "$WALLPAPER_OVERRIDE" "$STAGE/scripts/builtin/wallpapers/wallpaper-06.webp"
+  cp "$WALLPAPER_OVERRIDE" "$STAGE/scripts/builtin/nebula/background.webp"
+fi
+STAGED_WALLPAPER_COUNT="$(find "$STAGE/scripts/builtin/wallpapers" -type f -name '*.webp' | wc -l | tr -d '[:space:]')"
+if [ "${STAGED_WALLPAPER_COUNT:-0}" -le 0 ] || [ ! -s "$STAGE/scripts/builtin/nebula/theme.json" ]; then
+  echo "错误：staging 内置资产不完整（wallpapers=${STAGED_WALLPAPER_COUNT:-0}，缺少 nebula/theme.json）" >&2
+  exit 2
+fi
+cp "$NATIVE_LAUNCHER" "$STAGE/WorkDaddyLauncher.exe"
+printf '%s\n' "$PROFILE" > "$STAGE/scripts/profile-id.txt"
+echo "==> 原生入口: WorkDaddyLauncher.exe (${PROFILE})"
 # Windows cmd.exe expects CRLF in batch files.  Normalise every staged .cmd
 # after copying so a source edit made on macOS cannot leave a mixed-ending
 # launcher that silently stops before invoking Node.
@@ -253,16 +295,14 @@ if [ -f "$DIR/release/WorkDaddy.ico" ]; then
 else
   echo "==> 警告: 未找到 release/WorkDaddy.ico，桌面图标将回退为 cmd 默认"
 fi
-# 3.3) 排除开发/临时文件 + 顶层入口在 scripts\ 内的重复副本
-#      （Install-WorkDaddy.cmd / Start-WorkDaddy.cmd 只应存在于 zip 根，避免用户误进
-#       scripts\ 双击导致相对路径解析成 scripts\scripts\install-win.ps1 报错）
+# 3.3) 排除开发/临时文件 + scripts\ 内旧版安装/卸载入口副本。
 rm -rf "$STAGE/scripts/win/probe" "$STAGE/scripts/win/probe/"* 2>/dev/null || true
-rm -f "$STAGE/scripts/Install-WorkDaddy.cmd" "$STAGE/scripts/Start-WorkDaddy.cmd" 2>/dev/null || true
+# 排除本地维护备份目录，避免 *.bak 旧版 daemon/inject 混入发布包。
+rm -rf "$STAGE/scripts/.backup-"* 2>/dev/null || true
+rm -f "$STAGE/scripts/Install-WorkDaddy.cmd" "$STAGE/scripts/Start-WorkDaddy.cmd" "$STAGE/scripts/Stop-WorkDaddy.cmd" "$STAGE/scripts/Uninstall-WorkDaddy.cmd" 2>/dev/null || true
 find "$STAGE" -name '*.log' -delete 2>/dev/null || true
 find "$STAGE" -name '.DS_Store' -delete 2>/dev/null || true
-# 3.3a) AI 包品牌化：cmd 描述/桌面图标/安装目录名跟随工包显示为 WorkDaddy AI
-#       （仅 workbuddy-ai；CN 包保持 WorkDaddy。文件名 Install-WorkDaddy.cmd、
-#        数据目录 %APPDATA%\WorkDaddy、WorkDaddy.ico 不随包变，保持原样。）
+# 3.3a) AI 包品牌化：cmd 描述/桌面图标/安装目录名跟随工包显示为 WorkDaddy AI。
 if [ "$PROFILE" = "workbuddy-ai" ]; then
   echo "==> AI 包品牌化：cmd 描述 / 桌面图标 / 安装目录名 → WorkDaddy AI"
 "$PYTHON_BIN" - "$(winpath "$STAGE")" <<'PY'
@@ -286,16 +326,18 @@ def patch(path, pairs):
     with open(p, 'wb') as f:
         f.write((b'\xef\xbb\xbf' if has_bom else b'') + encoded)
 
-# zip 根两个入口 cmd
-patch('Install-WorkDaddy.cmd', [
-    ('WorkDaddy 一键安装', 'WorkDaddy AI 一键安装'),
-    (r'%LOCALAPPDATA%\Programs\WorkDaddy', r'%LOCALAPPDATA%\Programs\WorkDaddy AI'),
-    ('extracted WorkDaddy zip', 'extracted WorkDaddy AI zip'),
-])
+# zip 根启动入口
 patch('Start-WorkDaddy.cmd', [
     ('WorkDaddy 一键启动', 'WorkDaddy AI 一键启动'),
     ('「WorkDaddy」图标', '「WorkDaddy AI」图标'),
     ('WorkDaddy launcher starting', 'WorkDaddy AI launcher starting'),
+])
+patch('Stop-WorkDaddy.cmd', [
+    ('WorkDaddy stopped.', 'WorkDaddy AI stopped.'),
+])
+patch('scripts/uninstall-win.cmd', [
+    ('WorkDaddy Windows 卸载核心', 'WorkDaddy AI Windows 卸载核心'),
+    (r'%LOCALAPPDATA%\Programs\WorkDaddy', r'%LOCALAPPDATA%\Programs\WorkDaddy AI'),
 ])
 # scripts\ 内安装/启动/自检脚本（%LOCALAPPDATA%\Programs\WorkDaddy → WorkDaddy AI；数据目录不替换）
 patch('scripts/install-win.cmd', [
@@ -318,23 +360,42 @@ patch('scripts/verify-win.cmd', [
     (r'Desktop\WorkDaddy.lnk', r'Desktop\WorkDaddy AI.lnk'),
     ('桌面已有 WorkDaddy 图标', '桌面已有 WorkDaddy AI 图标'),
 ])
-print('==>  品牌化替换完成（Install/Start/install-win/launcher/verify-win + base64 提示）')
+print('==>  品牌化替换完成（Start/Stop/install-win/launcher/verify-win + base64 提示）')
 PY
 fi
-# 3.3.5) 非 ASCII 文件名守护：仅允许根目录的故障排查提示词，其余路径必须保持 ASCII。
+# CodeDaddy keeps stable internal launcher filenames; visible labels follow the package.
+if [[ "$PROFILE" == codebuddy-* ]]; then
+  "$PYTHON_BIN" - "$(winpath "$STAGE")" "$PACKAGE_NAME" <<'PYCODE'
+from pathlib import Path
+import sys
+stage, brand = Path(sys.argv[1]), sys.argv[2]
+client = 'CodeBuddy CN' if brand == 'CodeDaddy CN' else 'CodeBuddy'
+for name in ['Start-WorkDaddy.cmd', 'Stop-WorkDaddy.cmd', 'scripts/launcher.cmd', 'scripts/verify-win.cmd']:
+    file = stage / name
+    if not file.exists(): continue
+    raw = file.read_bytes()
+    text = raw.decode('utf-8-sig')
+    for old, new in [('WorkDaddy launcher', brand + ' launcher'), ('WorkDaddy stopped.', brand + ' stopped.'),
+                     ('WorkDaddy lifecycle', brand + ' lifecycle'), ('WorkDaddy Windows', brand + ' Windows'),
+                     ('WorkDaddy 安装包', brand + ' 安装包'), ('WorkDaddy is ready', brand + ' is ready'),
+                     ('WorkDaddy Node runtime', brand + ' Node runtime'), ('Close WorkBuddy', 'Close ' + client),
+                     ('Desktop\\WorkDaddy.lnk', 'Desktop\\' + brand + '.lnk')]:
+        text = text.replace(old, new)
+    file.write_bytes((b'\xef\xbb\xbf' if raw.startswith(b'\xef\xbb\xbf') else b'') + text.encode('utf-8'))
+PYCODE
+fi
+# 3.3.5) 非 ASCII 文件名守护：Windows 安装包路径必须保持 ASCII。
 #        macOS 自带 Info-ZIP 会使用 UTF-8 条目写入；安装/更新脚本本身仍全部使用 ASCII 路径。
 NON_ASCII_PATHS="$(find "$STAGE" -not -path '*/node_modules/*' 2>/dev/null | LC_ALL=C grep '[^ -~]' || true)"
-UNEXPECTED_NON_ASCII="$(printf '%s\n' "$NON_ASCII_PATHS" | LC_ALL=C grep -v '安装失败自主解决提示词\.txt$' || true)"
-if [ -n "$UNEXPECTED_NON_ASCII" ]; then
-  echo "==> ERROR: 发布包包含未批准的非 ASCII 文件路径，已终止打包！"
-  printf '%s\n' "$UNEXPECTED_NON_ASCII" | head -20
+if [ -n "$NON_ASCII_PATHS" ]; then
+  echo "==> ERROR: 发布包包含非 ASCII 文件路径，已终止打包！"
+  printf '%s\n' "$NON_ASCII_PATHS" | head -20
   rm -rf "$STAGE" 2>/dev/null || true
   exit 3
 fi
-echo "==> 非 ASCII 文件名守护通过（仅包含批准的故障排查提示词）"
-# 3.4) 打包：优先使用 Python zipfile，确保中文提示词写入 UTF-8 文件名标记。
-#      macOS 自带 zip 会把中文文件名按本地代码页写入，Windows/Python 解压后会出现乱码。
-#      没有 Python 且需要中文提示词时直接失败，避免生成名字损坏的发布包。
+echo "==> 非 ASCII 文件名守护通过"
+# 3.4) 打包：优先使用 Python zipfile，确保 Windows 条目编码稳定。
+#      macOS 自带 zip 会把非 ASCII 文件名按本地代码页写入，Windows/Python 解压后会出现乱码。
 if [ -n "$PYTHON_BIN" ]; then
   "$PYTHON_BIN" - "$(winpath "$STAGE")" "$(winpath "$DIR/$OUT")" <<'PY'
 import os
@@ -355,11 +416,7 @@ with zipfile.ZipFile(output, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
             arcname = os.path.relpath(source, stage).replace(os.sep, '/')
             archive.write(source, arcname)
 PY
-elif [ -f "$STAGE/安装失败自主解决提示词.txt" ]; then
-  echo "==> ERROR: 包含中文故障排查提示词，但当前环境没有可用 Python，无法生成 UTF-8 ZIP。"
-  rm -rf "$STAGE" 2>/dev/null || true
-  exit 4
-elif command -v zip >/dev/null 2>&1; then
+    elif command -v zip >/dev/null 2>&1; then
   (cd "$STAGE" && zip -r -q "$DIR/$OUT" .)
 else
   tar -a -cf "$DIR/$OUT" -C "$STAGE" .
@@ -369,10 +426,5 @@ if [ -d "$STAGE" ]; then
   find "$STAGE" -depth -delete 2>/dev/null || rm -rf "$STAGE" || true
 fi
 
-# 4) 清理临时内置到 scripts/ 的 builtin（避免污染仓库）；rm 可能触发安全删除钩子，失败不中断
-if [ -d "$BUILTIN_SRC" ] && [ -d scripts/builtin ]; then
-  rm -rf scripts/builtin 2>/dev/null || true
-fi
-
-echo "==> 安装暂存包完成: $(ls -lh "$OUT" | awk '{print $5}')"
-echo "==> 下一步由 build-win-installer.ps1 生成 Setup.exe；正式发行不保留该 ZIP。"
+echo "==> 便携包暂存完成: $(ls -lh "$OUT" | awk '{print $5}')"
+echo "==> 下一步由 build-win-installer.ps1 生成 Setup.exe 并发布该 ZIP。"

@@ -4,7 +4,8 @@ param(
   [string]$OutputDirectory = '',
   [string]$GitBashPath = '',
   [string]$IsccPath = '',
-  [string]$PythonPath = ''
+  [string]$PythonPath = '',
+  [string]$GoPath = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -61,7 +62,8 @@ function Invoke-WindowsZipBuild {
     [Parameter(Mandatory)][string]$Bash,
     [Parameter(Mandatory)][string]$Profile,
     [Parameter(Mandatory)][string]$ReleaseVersion,
-    [string]$CachedPython
+    [string]$CachedPython,
+    [string]$GoExecutable
   )
 
   $bashRepo = ConvertTo-GitBashPath $repoRoot
@@ -70,7 +72,12 @@ function Invoke-WindowsZipBuild {
     $pythonBash = ConvertTo-GitBashPath $CachedPython
     $pythonAssignment = " WORKDADDY_PYTHON=`"$pythonBash`""
   }
-  $command = "cd `"$bashRepo`" && WORKDADDY_BUILD_PROFILE=`"$Profile`" WORKDADDY_BUILD_VERSION=`"$ReleaseVersion`"$pythonAssignment bash scripts/build-win-zip.sh"
+  $goAssignment = ''
+  if ($GoExecutable) {
+    $goBash = ConvertTo-GitBashPath $GoExecutable
+    $goAssignment = " WORKDADDY_GO=`"$goBash`""
+  }
+  $command = "cd `"$bashRepo`" && WORKDADDY_BUILD_PROFILE=`"$Profile`" WORKDADDY_BUILD_VERSION=`"$ReleaseVersion`"$pythonAssignment$goAssignment bash scripts/build-win-zip.sh"
   Write-Host "`n==> 生成 $Profile staging ZIP"
   & $Bash -lc $command
   if ($LASTEXITCODE -ne 0) {
@@ -94,12 +101,16 @@ function Invoke-WindowsInstallerBuild {
   if ($LASTEXITCODE -ne 0) {
     throw "$Profile Setup.exe 生成失败（退出码 $LASTEXITCODE）。"
   }
-  $packageName = if ($Profile -eq 'workbuddy-ai') { 'WorkDaddy-AI' } else { 'WorkDaddy' }
+  $packageName = (@{'workbuddy-cn'='WorkDaddy'; 'workbuddy-ai'='WorkDaddy-AI'; 'codebuddy-cn'='CodeDaddy-CN'; 'codebuddy-intl'='CodeDaddy'})[$Profile]
   $setup = Join-Path $OutputDirectory "$packageName-Setup-$ReleaseVersion.exe"
+  $portable = Join-Path $OutputDirectory "$packageName-Portable-$ReleaseVersion.zip"
   if (-not (Test-Path -LiteralPath $setup -PathType Leaf)) {
     throw "未找到生成的安装包: $setup"
   }
-  return $setup
+  if (-not (Test-Path -LiteralPath $portable -PathType Leaf)) {
+    throw "未找到生成的便携包: $portable"
+  }
+  return $setup, $portable
 }
 
 try {
@@ -136,15 +147,27 @@ try {
     throw "找不到指定的 Python: $PythonPath"
   }
 
+  if (-not $GoPath) {
+    $goCommand = Get-Command go.exe -ErrorAction SilentlyContinue
+    if ($goCommand) { $GoPath = $goCommand.Source }
+    if (-not $GoPath) {
+      $cachedGo = Join-Path $env:USERPROFILE '.workdaddy-toolchains\go1.27.0\bin\go.exe'
+      if (Test-Path -LiteralPath $cachedGo -PathType Leaf) { $GoPath = $cachedGo }
+    }
+  }
+  if (-not $GoPath -or -not (Test-Path -LiteralPath $GoPath -PathType Leaf)) {
+    throw '找不到 Go 1.24+；请安装 Go 或使用 -GoPath 指定 go.exe。'
+  }
+
   New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
   $packages = @()
-  foreach ($profile in @('workbuddy-cn', 'workbuddy-ai')) {
-    Invoke-WindowsZipBuild -Bash $bash -Profile $profile -ReleaseVersion $Version -CachedPython $PythonPath
+  foreach ($profile in @('workbuddy-cn', 'workbuddy-ai', 'codebuddy-cn', 'codebuddy-intl')) {
+    Invoke-WindowsZipBuild -Bash $bash -Profile $profile -ReleaseVersion $Version -CachedPython $PythonPath -GoExecutable $GoPath
     $packages += Invoke-WindowsInstallerBuild -Profile $profile -ReleaseVersion $Version -Compiler $iscc
   }
 
   Write-Host "`n============================================================"
-  Write-Host "Windows 双版本安装包生成完成（版本 $Version）"
+  Write-Host "Windows 双版本 Setup.exe / Portable.zip 生成完成（版本 $Version）"
   foreach ($package in $packages) {
     $item = Get-Item -LiteralPath $package
     Write-Host ("{0}  ({1:N0} bytes)" -f $item.FullName, $item.Length)

@@ -49,7 +49,7 @@ test('Windows verifier reports missing package files as a failing process', { sk
     assert.ifError(result.error);
     assert.equal(result.status, 1, result.stdout + result.stderr);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
   }
 });
 
@@ -57,10 +57,11 @@ test('Windows verifier returns success for a complete source package', { skip: p
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'workdaddy-verify-win-complete-'));
   const scriptsDir = path.join(dir, 'scripts');
   const required = [
-    'daemon.js', 'session-db.js', 'lib.js', 'watchdog.js', 'win-launcher.js',
-    'windows-process-boundary.js', 'windows-process-boundary.ps1', 'windows-relaunch-standard.ps1', 'inject.js',
+    'daemon.js', 'session-db.js', 'secure-transfer.js', 'lib.js', 'watchdog.js', 'win-launcher.js',
+    'windows-process-boundary.js', 'windows-process-boundary.ps1', 'windows-relaunch-standard.ps1',
+    'workbuddy-compat.js', 'inject.js',
     'theme-patches.js', 'launcher.cmd', 'launcher-hidden.vbs', 'install-win.cmd',
-    'install-win.ps1', 'prepare-win-install.ps1', 'uninstall-win.ps1', 'apply-update.ps1',
+    'install-win.ps1', 'prepare-win-install.ps1', 'uninstall-win.cmd', 'uninstall-win.ps1', 'apply-update.ps1',
     path.join('win', 'setup.sed'), 'verify-win.cmd',
   ];
   try {
@@ -79,7 +80,7 @@ test('Windows verifier returns success for a complete source package', { skip: p
     assert.ifError(result.error);
     assert.equal(result.status, 0, result.stdout + result.stderr);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
   }
 });
 
@@ -112,6 +113,6 @@ test('Windows verifier restores the caller code page', { skip: process.platform 
     assert.match(result.stdout, /VERIFY_STATUS=1/);
     assert.match(result.stdout, /AFTER_CP=\s*437/);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
   }
 });

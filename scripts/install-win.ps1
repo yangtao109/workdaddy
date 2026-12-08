@@ -1,11 +1,12 @@
 ﻿# WorkDaddy Windows 安装脚本（install.sh 的 Windows 对应物）
 # 用法：双击 install-win.cmd，或 powershell -ExecutionPolicy Bypass -File install-win.ps1
-# 作用：复制到安装目录 → 初始化数据目录 → 清理旧登录自启 → 启动 launcher（WorkBuddy 已运行时提示退出）
+# 作用：复制到安装目录 → 初始化数据目录 → 处理登录自启选项 → 启动 launcher（WorkBuddy 已运行时提示退出）
 # 全程用户态，无需管理员权限。
 param(
   [string]$SrcDir = $PSScriptRoot,
   [string]$AppDir = '',
-  [string]$Profile = '__WBS_DEFAULT_PROFILE__'
+  [string]$Profile = '__WBS_DEFAULT_PROFILE__',
+  [switch]$AutoStart
 )
 
 try {
@@ -25,14 +26,14 @@ try { . (Join-Path $PSScriptRoot 'windows-process-boundary.ps1') } catch {
 }
 $ErrorActionPreference = 'Continue'
 if ([string]::IsNullOrWhiteSpace($Profile) -or $Profile -eq '__WBS_DEFAULT_PROFILE__') { $Profile = 'workbuddy-cn' }
-if ($Profile -ne 'workbuddy-ai') { $Profile = 'workbuddy-cn' }
+if ($Profile -notin @('workbuddy-cn', 'workbuddy-ai', 'codebuddy-cn', 'codebuddy-intl')) { throw 'Unknown client profile' }
 $env:WBSWITCH_PROFILE = $Profile
-$productName = if ($Profile -eq 'workbuddy-ai') { 'WorkDaddy AI' } else { 'WorkDaddy' }
+$productName = (@{'workbuddy-cn'='WorkDaddy'; 'workbuddy-ai'='WorkDaddy AI'; 'codebuddy-cn'='CodeDaddy CN'; 'codebuddy-intl'='CodeDaddy'})[$Profile]
 if ([string]::IsNullOrWhiteSpace($AppDir)) { $AppDir = Join-Path $env:LOCALAPPDATA (Join-Path 'Programs' $productName) }
 $targetScripts = Join-Path $AppDir 'scripts'
 $dataRoot = Join-Path $env:APPDATA 'WorkDaddy'
-$dataDir = if ($Profile -eq 'workbuddy-ai') { Join-Path $dataRoot 'profiles\workbuddy-ai' } else { $dataRoot }
-$uiPort = if ($Profile -eq 'workbuddy-ai') { 47833 } else { 47832 }
+$dataDir = if ($Profile -eq 'workbuddy-cn') { $dataRoot } else { Join-Path $dataRoot ('profiles\' + $Profile) }
+$uiPort = (@{'workbuddy-cn'=47832; 'workbuddy-ai'=47833; 'codebuddy-cn'=47834; 'codebuddy-intl'=47835})[$Profile]
 $env:WBSWITCH_PORT = [string]$uiPort
 $sentryReporter = Join-Path $SrcDir 'sentry-report.js'
 $nodeBin = $null
@@ -148,17 +149,26 @@ if (Test-Path $logoIcoSrc) {
   try { Copy-Item $logoIcoSrc $logoIco -Force; Write-InstallLine ('  图标复制 : ' + $logoIco) } catch {}
 }
 
-# 3) 禁用登录自启：WorkDaddy / WorkDaddy AI 共存时由用户手动启动对应端。
-#    同时清理旧版本可能留下的两个 Run 项；不要触碰其他应用的启动项。
+# 3) 登录自启：与安装器复选框、关于页开关共用同一个 HKCU Run 值（无窗口入口）。
+#    默认保留用户已有设置；-AutoStart 显式开启；只清理旧版遗留的非无窗口格式项。
+#    两个 profile 用各自的产品名命名，互不覆盖。
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 try {
-  foreach ($runName in @('WorkDaddy', 'WorkDaddy AI')) {
-    Remove-ItemProperty -Path $runKey -Name $runName -ErrorAction SilentlyContinue
+  $vbsPath = Join-Path $targetScripts 'launcher-hidden.vbs'
+  $runValue = '"' + (Join-Path $env:WINDIR 'System32\wscript.exe') + '" //nologo "' + $vbsPath + '"'
+  $existing = (Get-ItemProperty -Path $runKey -Name $productName -ErrorAction SilentlyContinue).$productName
+  if ($AutoStart) {
+    New-ItemProperty -Path $runKey -Name $productName -Value $runValue -PropertyType String -Force | Out-Null
+    Write-InstallLine '  自启：已开启（无窗口入口）'
+  } elseif ($existing -and -not ($existing -match 'launcher-hidden\.vbs')) {
+    Remove-ItemProperty -Path $runKey -Name $productName -ErrorAction SilentlyContinue
+    Write-InstallLine '  自启：已清理旧版启动项'
+  } else {
+    Write-InstallLine '  自启：保持现有设置（可在关于页开关）'
   }
-  Write-InstallLine '  自启：已禁用（已清理 WorkDaddy / WorkDaddy AI 登录启动项）'
 } catch {
-  Write-InstallLine ('  自启清理失败（可忽略，之后手动双击 launcher.cmd 即可）: ' + $_.Exception.Message)
-  Send-Sentry 'windows-install-autostart-cleanup' ('清理登录自启失败: ' + $_.Exception.Message) 0
+  Write-InstallLine ('  自启设置失败（可忽略，之后可在关于页开启）: ' + $_.Exception.Message)
+  Send-Sentry 'windows-install-autostart-cleanup' ('设置登录自启失败: ' + $_.Exception.Message) 0
 }
 
 # 4) 启动（daemon + 以 CDP 模式重启 WorkBuddy + 注入）
@@ -210,5 +220,5 @@ Write-InstallLine ('  profile  : ' + $Profile)
 Write-InstallLine ("  安装目录 : " + $AppDir)
 Write-InstallLine ("  数据目录 : " + $dataDir)
 Write-InstallLine ('  备份账号 : ' + (Join-Path $dataDir 'accounts'))
-Write-InstallLine '  卸载     : 运行安装目录 scripts\uninstall-win.ps1'
+Write-InstallLine '  卸载     : 运行安装目录 scripts\uninstall-win.cmd（或包根 Uninstall-WorkDaddy.cmd）'
 Write-InstallLine '=============================================================='

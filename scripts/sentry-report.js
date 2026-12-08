@@ -11,11 +11,11 @@ const os = require('os');
 const path = require('path');
 const https = require('https');
 const crypto = require('crypto');
+const plat = require('./platform.js');
 
 const DEFAULT_DSN = 'https://6cc1bae83102c222717df3b6e74ae9d4@o4511947624939520.ingest.us.sentry.io/4511947692572672';
 const CLIENT = 'workdaddy-sentry/1';
 const HOME = os.homedir();
-const IS_WIN = process.platform === 'win32';
 const PROFILE_ID = String(process.env.WBSWITCH_PROFILE || 'workbuddy-cn').trim().toLowerCase();
 const CLIENT_VARIANT = PROFILE_ID === 'workbuddy-ai' ? 'workbuddy-ai'
   : PROFILE_ID === 'codebuddy-cn' ? 'codebuddy-cn'
@@ -23,11 +23,15 @@ const CLIENT_VARIANT = PROFILE_ID === 'workbuddy-ai' ? 'workbuddy-ai'
 const CLIENT_NAME = CLIENT_VARIANT === 'workbuddy-ai' ? 'WorkBuddy AI'
   : CLIENT_VARIANT === 'codebuddy-cn' ? 'CodeBuddy CN'
     : CLIENT_VARIANT === 'codebuddy-intl' ? 'CodeBuddy' : 'WorkBuddy';
-const SHARED_DATA_DIR = IS_WIN
-  ? path.join(process.env.APPDATA || path.join(HOME, 'AppData', 'Roaming'), 'WorkDaddy')
-  : path.join(HOME, 'Library', 'Application Support', 'WorkDaddy');
+// 平台路径统一由 platform.js 推导（同目录、零 npm 依赖，不违反本文件的「不依赖 npm」约束）。
+// 语义与原先的内联写法逐平台一致：Windows %APPDATA% / macOS ~/Library/Application Support。
+// Linux 原先落在「非 Windows 即 macOS」分支，会在用户家目录下凭空创建
+// ~/Library/Application Support/WorkDaddy，这里改为 $XDG_CONFIG_HOME。
+const SHARED_DATA_DIR = process.env.WBSWITCH_SHARED_DATA_DIR
+  || path.join(plat.appSupport, 'WorkDaddy');
 const DATA_DIR = process.env.WBSWITCH_DATA_DIR || (PROFILE_ID === 'workbuddy-cn'
   ? SHARED_DATA_DIR : path.join(SHARED_DATA_DIR, 'profiles', PROFILE_ID));
+const INSTALLATION_ID_FILE = path.join(SHARED_DATA_DIR, 'installation-id');
 const OUTBOX_DIR = path.join(DATA_DIR, 'telemetry', 'outbox');
 const TELEMETRY_SETTINGS_FILE = path.join(DATA_DIR, 'telemetry-settings.json');
 const MAX_OUTBOX_FILES = 50;
@@ -36,6 +40,54 @@ const REQUEST_TIMEOUT_MS = 3000;
 const MAX_TEXT = 6000;
 const FORCE_SEND_ATTEMPTS = 6;
 const FORCE_SEND_DELAYS_MS = [250, 500, 1000, 2000, 3000];
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+let processInstallationId = null;
+
+function installationId() {
+  if (processInstallationId) return processInstallationId;
+  const readPersisted = () => {
+    const value = fs.readFileSync(INSTALLATION_ID_FILE, 'utf8').trim();
+    if (!UUID_PATTERN.test(value)) throw new Error('invalid installation id');
+    try { fs.chmodSync(INSTALLATION_ID_FILE, 0o600); } catch (_) {}
+    return value.toLowerCase();
+  };
+  try {
+    processInstallationId = readPersisted();
+    return processInstallationId;
+  } catch (_) {}
+
+  const generated = crypto.randomUUID().toLowerCase();
+  let temp = '';
+  try {
+    fs.mkdirSync(SHARED_DATA_DIR, { recursive: true, mode: 0o700 });
+    try { fs.chmodSync(SHARED_DATA_DIR, 0o700); } catch (_) {}
+    temp = `${INSTALLATION_ID_FILE}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+    fs.writeFileSync(temp, generated + '\n', { flag: 'wx', mode: 0o600 });
+    try {
+      // Publish a fully-written inode atomically. Concurrent CN/AI starts either
+      // create this link or read the winner; neither can observe a partial ID.
+      fs.linkSync(temp, INSTALLATION_ID_FILE);
+      try { fs.chmodSync(INSTALLATION_ID_FILE, 0o600); } catch (_) {}
+      processInstallationId = generated;
+    } catch (error) {
+      if (!error || error.code !== 'EEXIST') throw error;
+      processInstallationId = readPersisted();
+    }
+  } catch (_) {
+    // Identity is diagnostic only. Never make startup depend on persistence.
+    processInstallationId = generated;
+  } finally {
+    if (temp) try { fs.unlinkSync(temp); } catch (_) {}
+  }
+  return processInstallationId;
+}
+
+function persistentInstallationId() {
+  const id = installationId();
+  try {
+    return fs.readFileSync(INSTALLATION_ID_FILE, 'utf8').trim().toLowerCase() === id ? id : null;
+  } catch (_) { return null; }
+}
 
 function telemetrySettingsPath(env = process.env) {
   const dataDir = String(env.WBSWITCH_DATA_DIR || DATA_DIR);
@@ -218,6 +270,7 @@ function makeEvent({ stage, message, level = 'error', tags = {}, extra = {}, exc
     message: redactText(message || 'WorkDaddy telemetry event'),
     logger: 'workdaddy',
     release: `workdaddy@${version}`,
+    user: { id: installationId() },
     tags: sanitize({
       source: 'workdaddy',
       stage: stage || 'unknown',
@@ -320,6 +373,7 @@ async function cli() {
 }
 
 module.exports = {
+  persistentInstallationId,
   captureMessage,
   captureException,
   flushOutbox,
